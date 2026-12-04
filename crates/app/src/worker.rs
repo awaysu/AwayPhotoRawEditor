@@ -515,9 +515,8 @@ impl Worker {
             let plan = awpr_core::pipeline::WindowPlan::new(&job.adj, ctx, src.width, src.height)?;
             let y0 = ((job.rows.0.clamp(0.0, 1.0) * plan.out_h as f32).floor() as usize).min(plan.out_h - 1);
             let y1 = ((job.rows.1.clamp(0.0, 1.0) * plan.out_h as f32).ceil() as usize).clamp(y0 + 1, plan.out_h);
-            let (a, b) = plan.source_rows(y0, y1);
-            let local = g.local_rows(src, &job.adj, ctx, a, b).ok()?;
-            Some((plan.finish(&local, a, &job.adj, y0, y1), y0, plan.out_w, plan.out_h))
+            let out = plan.render(&job.adj, y0, y1, |a, b| g.local_rows(src, &job.adj, ctx, a, b)).ok()?;
+            Some((out, y0, plan.out_w, plan.out_h))
         });
         let (out, y_off, out_w, out_h) = window.unwrap_or_else(|| {
             let out = job.gpu.and_then(|g| g.apply_any(src, &job.adj, ctx).ok()).unwrap_or_else(|| apply_to_float(src, &job.adj, ctx));

@@ -14,7 +14,7 @@
 
 use crate::buffer::{round_half_even, round_half_even_f32, FloatImage};
 use crate::color::{self, WhiteBalanceReference};
-use crate::model::{CameraColorInfo, ImageAdjustments, LinearGradient, Rotation};
+use crate::model::{CameraColorInfo, HealSpot, ImageAdjustments, LinearGradient, Rotation};
 use crate::tone;
 use crate::masks::MaskParams;
 use crate::v3::V3Params;
@@ -267,8 +267,9 @@ pub fn run_tail<T: StageTarget>(mut t: T, adj: &ImageAdjustments, ctx: &ProcessC
 /// the crop resample and the vignette of `run_tail`, row for row the same arithmetic.
 ///
 /// Only for a tail that keeps rows local: no distortion (it maps through the whole
-/// frame), no 90° turn (rows become columns), no heal (it copies from anywhere), and the
-/// full geometry (not an overlay's). `None` otherwise: render the whole image.
+/// frame), no 90° turn (rows become columns), and not the crop overlay's frame. `None`
+/// otherwise: render the whole image. Heal spots (step 8) read from anywhere in the
+/// photo: `render` also renders the few rows their sources are in.
 #[derive(Debug, Clone, Copy)]
 pub struct WindowPlan {
     /// The whole output's size.
@@ -282,7 +283,7 @@ pub struct WindowPlan {
 
 impl WindowPlan {
     pub fn new(adj: &ImageAdjustments, ctx: &ProcessContext, src_w: usize, src_h: usize) -> Option<Self> {
-        if ctx.skip_crop_rect || !adj.heal_spots.is_empty() {
+        if ctx.skip_crop_rect {
             return None;
         }
         let (w, h) = (src_w, src_h);
@@ -329,8 +330,24 @@ impl WindowPlan {
         (a, b)
     }
 
-    /// Output rows `y0..y1` from `local`: steps 1-7 of source rows `a..a + local.height`.
-    pub fn finish(&self, local: &FloatImage, a: usize, adj: &ImageAdjustments, y0: usize, y1: usize) -> FloatImage {
+    /// Output rows `y0..y1` of the whole render. `local_rows(a, b)` renders steps 1-7 of
+    /// source rows `a..b` (full width): called for the rows the output reads and, with
+    /// heal spots, for the rows their sources are in.
+    pub fn render<E>(&self, adj: &ImageAdjustments, y0: usize, y1: usize, mut local_rows: impl FnMut(usize, usize) -> Result<FloatImage, E>) -> Result<FloatImage, E> {
+        let (a, b) = self.source_rows(y0, y1);
+        let mut local = local_rows(a, b)?;
+        if !adj.heal_spots.is_empty() {
+            let mut patches = Vec::new();
+            for (pa, pb) in heal_patch_rows(adj, self.src_w, self.src_h, a, b) {
+                patches.push((pa, local_rows(pa, pb)?));
+            }
+            heal_rows(&mut local, a, self.src_h, adj, &patches);
+        }
+        Ok(self.finish(&local, a, adj, y0, y1))
+    }
+
+    /// Output rows `y0..y1` from `local`: steps 1-8 of source rows `a..a + local.height`.
+    fn finish(&self, local: &FloatImage, a: usize, adj: &ImageAdjustments, y0: usize, y1: usize) -> FloatImage {
         debug_assert_eq!(local.width, self.src_w);
         let rows = y1 - y0;
         let mut out = match self.crop {
@@ -1024,6 +1041,140 @@ fn inpaint_spot(dst: &mut FloatImage, src: &FloatImage, tx: i64, ty: i64, radius
             dst.data[di] = dst.data[di] * (1.0 - a) + fr * a;
             dst.data[di + 1] = dst.data[di + 1] * (1.0 - a) + fg * a;
             dst.data[di + 2] = dst.data[di + 2] * (1.0 - a) + fb * a;
+        }
+    }
+}
+
+// Step 8 on rows `a..b` of a larger image (`WindowPlan::render`): the same spots, radii
+// and blends as `heal`, which reads a snapshot of the whole image — here the snapshot is
+// the strip itself plus `patches`, the other rows the spots touching the strip read.
+
+/// A spot's geometry in whole-image pixels, as `heal` computes it: (radius, tx, ty, and
+/// the source centre for a clone).
+fn heal_geometry(spot: &HealSpot, w: usize, h: usize) -> (i64, i64, i64, Option<(i64, i64)>) {
+    let max_dim = w.max(h) as f64;
+    let radius = (round_half_even(spot.radius_norm * max_dim) as i64).max(1);
+    let tx = round_half_even(spot.target_x * w as f64) as i64;
+    let ty = round_half_even(spot.target_y * h as f64) as i64;
+    let source = (!spot.use_inpaint).then(|| (round_half_even(spot.source_x * w as f64) as i64, round_half_even(spot.source_y * h as f64) as i64));
+    (radius, tx, ty, source)
+}
+
+/// The rows outside `a..b` that the heal spots touching rows `a..b` read, as merged
+/// ranges (ranges closer than 256 rows are rendered as one strip).
+fn heal_patch_rows(adj: &ImageAdjustments, w: usize, h: usize, a: usize, b: usize) -> Vec<(usize, usize)> {
+    let mut ranges: Vec<(i64, i64)> = Vec::new();
+    for spot in &adj.heal_spots {
+        let (radius, _, ty, source) = heal_geometry(spot, w, h);
+        if ty + radius < a as i64 || ty - radius >= b as i64 {
+            continue; // writes nothing in these rows
+        }
+        let (lo, hi) = match source {
+            Some((_, sy)) => (sy - radius, sy + radius + 1),
+            None => {
+                let ring = radius + (radius / 2).max(2);
+                (ty - ring, ty + ring + 1)
+            }
+        };
+        let (lo, hi) = (lo.max(0), hi.min(h as i64));
+        // The parts above and below the strip.
+        if lo < a as i64 {
+            ranges.push((lo, hi.min(a as i64)));
+        }
+        if hi > b as i64 {
+            ranges.push((lo.max(b as i64), hi));
+        }
+    }
+    ranges.retain(|(lo, hi)| lo < hi);
+    ranges.sort();
+    let mut merged: Vec<(i64, i64)> = Vec::new();
+    for (lo, hi) in ranges {
+        match merged.last_mut() {
+            Some(last) if lo <= last.1 + 256 && (lo < a as i64) == (last.0 < a as i64) => last.1 = last.1.max(hi),
+            _ => merged.push((lo, hi)),
+        }
+    }
+    merged.into_iter().map(|(lo, hi)| (lo as usize, hi as usize)).collect()
+}
+
+fn heal_rows(strip: &mut FloatImage, a: usize, full_h: usize, adj: &ImageAdjustments, patches: &[(usize, FloatImage)]) {
+    let (w, h) = (strip.width as i64, full_h as i64);
+    let snapshot = strip.clone(); // spots do not feed each other
+    let (a, rows) = (a as i64, strip.height as i64);
+    // A pixel of the image before step 8, where these rows have it.
+    let read = |x: i64, y: i64| -> Option<[f32; 3]> {
+        let (buf, row) = if y >= a && y < a + rows {
+            (&snapshot, y - a)
+        } else {
+            let (pa, p) = patches.iter().find(|(pa, p)| y >= *pa as i64 && y < (*pa + p.height) as i64)?;
+            (p, y - *pa as i64)
+        };
+        let i = ((row * w + x) * 4) as usize;
+        Some([buf.data[i], buf.data[i + 1], buf.data[i + 2]])
+    };
+    for spot in &adj.heal_spots {
+        let (radius, tx, ty, source) = heal_geometry(spot, w as usize, full_h);
+        if ty + radius < a || ty - radius >= a + rows {
+            continue;
+        }
+        // inpaint_spot's ring average.
+        let fill = if source.is_none() {
+            let (mut sr, mut sg, mut sb) = (0.0f64, 0.0f64, 0.0f64);
+            let mut n = 0;
+            let ring = radius + (radius / 2).max(2);
+            let mut ang = 0.0f64;
+            while ang < PI * 2.0 {
+                let qx = tx + (ang.cos() * ring as f64) as i64;
+                let qy = ty + (ang.sin() * ring as f64) as i64;
+                ang += 0.3;
+                if !in_bounds(qx, qy, w, h) {
+                    continue;
+                }
+                let Some(q) = read(qx, qy) else { continue };
+                sr += q[0] as f64;
+                sg += q[1] as f64;
+                sb += q[2] as f64;
+                n += 1;
+            }
+            if n == 0 {
+                continue;
+            }
+            Some([(sr / n as f64) as f32, (sg / n as f64) as f32, (sb / n as f64) as f32])
+        } else {
+            None
+        };
+        for dy in -radius..=radius {
+            let py = ty + dy;
+            if py < a || py >= a + rows {
+                continue; // not a row of this strip
+            }
+            for dx in -radius..=radius {
+                let dist = ((dx * dx + dy * dy) as f64).sqrt();
+                if dist > radius as f64 {
+                    continue;
+                }
+                let px = tx + dx;
+                if !in_bounds(px, py, w, h) {
+                    continue;
+                }
+                let q = match (fill, source) {
+                    (Some(f), _) => f,
+                    (None, Some((sx, sy))) => {
+                        let (qx, qy) = (sx + dx, sy + dy);
+                        if !in_bounds(qx, qy, w, h) {
+                            continue;
+                        }
+                        let Some(q) = read(qx, qy) else { continue };
+                        q
+                    }
+                    (None, None) => continue,
+                };
+                let al = (1.0 - smooth(dist / radius as f64)) as f32;
+                let di = (((py - a) * w + px) * 4) as usize;
+                for c in 0..3 {
+                    strip.data[di + c] = strip.data[di + c] * (1.0 - al) + q[c] * al;
+                }
+            }
         }
     }
 }

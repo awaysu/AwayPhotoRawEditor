@@ -4,7 +4,7 @@
 //! for several adjustment sets and row windows, with the time each took.
 
 use awpr_core::pipeline::WindowPlan;
-use awpr_core::{FloatImage, ImageAdjustments, LinearGradient, LocalMask, MaskKind, ProcessContext};
+use awpr_core::{FloatImage, HealSpot, ImageAdjustments, LinearGradient, LocalMask, MaskKind, ProcessContext};
 use awpr_gpu::GpuPipeline;
 use std::time::Instant;
 
@@ -15,7 +15,25 @@ fn cases() -> Vec<(&'static str, ImageAdjustments, bool)> {
 
 fn tool_cases() -> Vec<(&'static str, ImageAdjustments, bool)> {
     let (_, cropped) = plain_cases().swap_remove(2);
-    vec![("工具座標（裁切不套用）＋暗角", ImageAdjustments { rotation: awpr_core::Rotation::R90, ..cropped }, true)]
+    // Spots inside the middle window, across its edges, in the other windows, with
+    // sources far away, at the photo's edge, and overlapping each other.
+    let spot = |tx: f64, ty: f64, sx: f64, sy: f64, r: f64, inpaint: bool| HealSpot { target_x: tx, target_y: ty, source_x: sx, source_y: sy, radius_norm: r, use_inpaint: inpaint, ..Default::default() };
+    let heal = vec![
+        spot(0.3, 0.5, 0.35, 0.52, 0.01, false),
+        spot(0.5, 0.42, 0.6, 0.1, 0.02, false),
+        spot(0.52, 0.425, 0.1, 0.95, 0.015, false),
+        spot(0.7, 0.61, 0.7, 0.3, 0.03, true),
+        spot(0.2, 0.05, 0.25, 0.9, 0.02, false),
+        spot(0.9, 0.999, 0.5, 0.5, 0.02, false),
+        spot(0.001, 0.3, 0.999, 0.001, 0.02, false),
+        spot(0.45, 0.85, 0.0, 0.0, 0.01, true),
+    ];
+    let (_, base) = plain_cases().swap_remove(0);
+    vec![
+        ("工具座標（裁切不套用）＋暗角", ImageAdjustments { rotation: awpr_core::Rotation::R90, ..cropped.clone() }, true),
+        ("修護 8 點（工具座標）", ImageAdjustments { heal_spots: heal.clone(), sharpening: 30.0, ..base }, true),
+        ("修護 8 點＋裁切＋角度＋暗角", ImageAdjustments { heal_spots: heal, ..cropped }, false),
+    ]
 }
 
 fn plain_cases() -> Vec<(&'static str, ImageAdjustments)> {
@@ -89,12 +107,17 @@ pub fn run(path: &str, report: Option<&str>) -> i32 {
             let y1 = ((f1 * plan.out_h as f32) as usize).clamp(y0 + 1, plan.out_h);
             let t = Instant::now();
             let (a, b) = plan.source_rows(y0, y1);
-            let Ok(local) = gpu.local_rows(&full, &adj, &ctx, a, b) else {
+            let mut strips = 0;
+            let rendered = plan.render(&adj, y0, y1, |a, b| {
+                strips += 1;
+                gpu.local_rows(&full, &adj, &ctx, a, b)
+            });
+            let Ok(part) = rendered else {
                 line(format!("!! {name}: 部分列算圖失敗"));
                 ok = false;
                 continue;
             };
-            let part: FloatImage = plan.finish(&local, a, &adj, y0, y1);
+            let _: &FloatImage = &part;
             let t_part = t.elapsed().as_secs_f64() * 1000.0;
             let stride = whole.width * 4;
             let reference = &whole.data[y0 * stride..y1 * stride];
@@ -116,7 +139,7 @@ pub fn run(path: &str, report: Option<&str>) -> i32 {
             let pass = d2 == 0 && (d1 as f64) <= px as f64 * 0.0007;
             ok &= pass;
             line(format!(
-                "{} {name:<20} 列 {y0:>5}..{y1:<5}（來源 {a}..{b}） 部分 {t_part:>5.0} ms／整張 {t_whole:>5.0} ms　最大差 {maxf:.2e}　8-bit 差1 {d1} 像素（{:.4}%）差≥2 {d2}",
+                "{} {name:<20} 列 {y0:>5}..{y1:<5}（來源 {a}..{b}，{strips} 條） 部分 {t_part:>5.0} ms／整張 {t_whole:>5.0} ms　最大差 {maxf:.2e}　8-bit 差1 {d1} 像素（{:.4}%）差≥2 {d2}",
                 if pass { "✅" } else { "❌" },
                 d1 as f64 * 100.0 / px as f64
             ));
