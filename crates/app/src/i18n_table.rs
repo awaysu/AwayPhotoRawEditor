@@ -273,6 +273,9 @@ pub static TABLE: &[(&str, [&str; 7])] = &[
     ("匯出「{0}」失敗：{1}", ["Failed to export “{0}”: {1}", "「{0}」の書き出しに失敗：{1}", "‘{0}’ 내보내기 실패: {1}", "导出“{0}”失败：{1}", "Export von „{0}“ fehlgeschlagen: {1}", "Échec de l'exportation de « {0} » : {1}", "Error al exportar “{0}”: {1}"]),
     // ---- added by the Rust build ----
     ("CPU 算圖", ["CPU render", "CPU 描画", "CPU 렌더링", "CPU 渲染", "CPU-Rendering", "Rendu CPU", "Render por CPU"]),
+    ("載入原尺寸…", ["Loading full size…", "原寸を読み込み中…", "원본 크기 불러오는 중…", "加载原尺寸…", "Originalgröße wird geladen…", "Chargement en taille réelle…", "Cargando tamaño original…"]),
+    ("原尺寸", ["Full size", "原寸", "원본 크기", "原尺寸", "Originalgröße", "Taille réelle", "Tamaño original"]),
+    ("相機預覽", ["Camera preview", "カメラのプレビュー", "카메라 미리 보기", "相机预览", "Kameravorschau", "Aperçu de l’appareil", "Vista previa de la cámara"]),
     ("CPU 算圖中…", ["Rendering on CPU…", "CPU で描画中…", "CPU 렌더링 중…", "CPU 渲染中…", "CPU-Rendering…", "Rendu CPU…", "Renderizando por CPU…"]),
     ("GPU 上傳失敗，改用 CPU：{0}", ["GPU upload failed, using CPU: {0}", "GPU への転送に失敗、CPU を使用：{0}", "GPU 업로드 실패, CPU 사용: {0}", "GPU 上传失败，改用 CPU：{0}", "GPU-Upload fehlgeschlagen, CPU wird verwendet: {0}", "Échec du transfert GPU, CPU utilisé : {0}", "Error al subir a la GPU, se usa la CPU: {0}"]),
     ("GPU 無法使用，改用 CPU：{0}", ["GPU unavailable, using CPU: {0}", "GPU を使用できません、CPU を使用：{0}", "GPU 사용 불가, CPU 사용: {0}", "GPU 无法使用，改用 CPU：{0}", "GPU nicht verfügbar, CPU wird verwendet: {0}", "GPU indisponible, CPU utilisé : {0}", "GPU no disponible, se usa la CPU: {0}"]),

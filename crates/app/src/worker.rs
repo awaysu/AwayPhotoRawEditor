@@ -6,7 +6,7 @@ use awpr_core::{color::WhiteBalanceReference, libraw, FloatImage, ImageAdjustmen
 use awpr_photo::loader::{self, DecodeSource, LoaderOptions, ThumbnailBase};
 use awpr_photo::{codec, exif, paths, store, ExifData};
 use eframe::egui;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -16,10 +16,52 @@ pub enum Msg {
     /// One more photo's caches are ready (folder generation `gen`).
     CacheProgress { gen: u64, done: usize, total: usize, name: String },
     CpuRendered { version: u64, image: Arc<FloatImage> },
+    /// The camera's embedded preview of the photo being loaded (load `version`), shown
+    /// while its RAW is decoded for the first time.
+    Preview { version: u64, image: Arc<FloatImage> },
+    /// A full-resolution render for the 100 % view (`Worker::detail`).
+    Detail(Box<DetailFrame>),
+    /// The full-resolution render with this request id could not be made (the photo no
+    /// longer decodes): the 100 % view keeps the proxy.
+    DetailFailed(u64),
     /// A 處理版本 3 RAW's linear proxy is built (its photos can switch to it).
     ProxyV3Ready { path: String },
     /// Nothing could decode this photo (a HEIC without a system decoder).
     Undecodable { path: String },
+}
+
+/// Render the open photo at full resolution — exactly as export renders it — for the
+/// 100 % view.
+pub struct DetailJob {
+    pub id: u64,
+    pub item: Item,
+    pub adj: ImageAdjustments,
+    pub opt: LoaderOptions,
+    pub camera: Option<awpr_core::CameraColorInfo>,
+    pub gpu: Option<&'static awpr_gpu::GpuPipeline>,
+    /// The output rows wanted, as fractions of its height (the view and a margin).
+    pub rows: (f32, f32),
+    /// The 漸層 / 修護 / 遮罩 tools' frame: before the geometry (`ProcessContext`).
+    pub skip_geometry: bool,
+}
+
+pub struct DetailFrame {
+    pub id: u64,
+    /// The photo's long edge in its own pixels (before crop).
+    pub source_long: usize,
+    /// Output rows `y_off..y_off + image height` of a `out_w`×`out_h` render (all of it
+    /// when the photo is rendered whole).
+    pub image: egui::ColorImage,
+    pub y_off: usize,
+    pub out_w: usize,
+    pub out_h: usize,
+    pub millis: u128,
+}
+
+enum DetailCmd {
+    Render(DetailJob),
+    /// Drop the cached full-size source (no photo open any more).
+    Clear,
 }
 
 /// Why a HEIC did not decode, in the interface language.
@@ -87,6 +129,21 @@ pub struct Worker {
     /// first; a photo the user opens is put there.
     v3_queue: Arc<Mutex<std::collections::VecDeque<V3Job>>>,
     v3_signal: Sender<()>,
+    /// The latest full-resolution request (older ones still waiting are dropped).
+    detail_slot: Arc<Mutex<Option<DetailCmd>>>,
+    detail_signal: Sender<()>,
+    /// Decodes the user is waiting for (the photo being opened, the 100 % view): the
+    /// folder cache builder starts no new photo while any runs.
+    busy: Arc<AtomicUsize>,
+}
+
+/// Marks a decode the user is waiting for (`Worker::editor_busy`) until dropped.
+pub struct BusyGuard(Arc<AtomicUsize>);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 struct V3Job {
@@ -107,6 +164,7 @@ impl Worker {
         let (tx, rx) = std::sync::mpsc::channel();
         let (sig_tx, sig_rx) = std::sync::mpsc::channel::<()>();
         let (v3_tx, v3_rx) = std::sync::mpsc::channel::<()>();
+        let (detail_tx, detail_rx) = std::sync::mpsc::channel::<()>();
         let w = Self {
             tx,
             ctx,
@@ -115,7 +173,29 @@ impl Worker {
             thumb_signal: sig_tx,
             v3_queue: Default::default(),
             v3_signal: v3_tx,
+            detail_slot: Default::default(),
+            detail_signal: detail_tx,
+            busy: Default::default(),
         };
+        // One full-resolution thread; it keeps the open photo's decoded source so a new
+        // render after an adjustment does not decode again.
+        let wd = w.clone();
+        std::thread::Builder::new()
+            .name("detail".into())
+            .spawn(move || {
+                let mut cache: Option<(String, bool, bool, Arc<FloatImage>, ProcessContext)> = None;
+                while detail_rx.recv().is_ok() {
+                    loop {
+                        let cmd = wd.detail_slot.lock().unwrap().take();
+                        match cmd {
+                            None => break,
+                            Some(DetailCmd::Clear) => cache = None,
+                            Some(DetailCmd::Render(job)) => wd.render_detail(job, &mut cache),
+                        }
+                    }
+                }
+            })
+            .expect("detail thread");
         // One linear-proxy thread: a full LibRaw decode each, behind the first stage.
         let w3 = w.clone();
         std::thread::Builder::new()
@@ -151,6 +231,12 @@ impl Worker {
     fn send(&self, m: Msg) {
         let _ = self.tx.send(m);
         self.ctx.request_repaint();
+    }
+
+    /// Hold the folder cache builder back (it starts no new photo) until the guard drops.
+    pub fn editor_busy(&self) -> BusyGuard {
+        self.busy.fetch_add(1, Ordering::SeqCst);
+        BusyGuard(self.busy.clone())
     }
 
     // ---- thumbnails ------------------------------------------------------------
@@ -190,13 +276,19 @@ impl Worker {
         let queue = Arc::new(Mutex::new(sources.into_iter().rev().collect::<Vec<_>>()));
         let done = Arc::new(AtomicU64::new(0));
         let items = Arc::new(items);
-        for t in 0..2 {
+        for t in 0..cache_threads() {
             let (w, queue, done, items, all) = (self.clone(), queue.clone(), done.clone(), items.clone(), all.clone());
             std::thread::Builder::new()
                 .name(format!("cache{t}"))
                 .spawn(move || loop {
                     if w.folder_gen.load(Ordering::SeqCst) != gen {
                         return;
+                    }
+                    // The user is waiting on a decode: leave the cores to it (a photo
+                    // already started here still finishes).
+                    if w.busy.load(Ordering::SeqCst) > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        continue;
                     }
                     let Some(path) = queue.lock().unwrap().pop() else { return };
                     if !loader::ensure_thumbnail_cache(&path, opt) {
@@ -209,8 +301,16 @@ impl Worker {
                     // Seed the XML so the as-shot white balance is set once, here.
                     let mut e = exif::read(&path);
                     enrich_camera_color(&path, &mut e, opt);
-                    store::ensure_default(&path, Some(&e), 0);
-                    loader::ensure_proxy_cache(&path, opt);
+                    let adj = store::ensure_default(&path, Some(&e), 0);
+                    // A 處理版本 3 RAW gets its linear proxy from the same LibRaw unpack
+                    // as the usual one (`ensure_proxy_caches`): one decode per photo
+                    // instead of a second one in stage 2 (61 MP: 9.6 s → 7.8 s).
+                    let cam = e.camera.as_ref().filter(|_| adj.is_v3());
+                    let v3_before = cam.is_some() && loader::proxy_v3_ready(&path);
+                    loader::ensure_proxy_caches(&path, opt, cam);
+                    if cam.is_some() && !v3_before && loader::proxy_v3_ready(&path) {
+                        w.send(Msg::ProxyV3Ready { path: path.clone() });
+                    }
                     for it in items.iter().filter(|i| i.path == path) {
                         w.thumbnail(it, None, 0);
                     }
@@ -301,8 +401,41 @@ impl Worker {
                 if enriched && !reload {
                     let _ = store::save(&item.path, &adj, item.copy, Some(&e));
                 }
-                let proxy = loader::load_proxy_for(&item.path, &adj, e.camera.as_ref(), opt);
-                if adj.is_v3() && loader::linear_capable(&item.path, e.camera.as_ref(), opt) && !loader::proxy_v3_ready(&item.path) {
+                let cam = e.camera.as_ref();
+                let linear = adj.is_v3() && loader::linear_capable(&item.path, cam, opt);
+                if paths::is_raw(&item.path) && !loader::editor_source_cached(&item.path, &adj, cam, opt) {
+                    // The RAW must be decoded first (seconds for 60 MP): show the camera's
+                    // own preview with the photo's adjustments until then, as the strip
+                    // thumbnails do.
+                    if !reload && opt.use_libraw {
+                        crate::trace(&format!("load: metadata and XML ready after {} ms", t0.elapsed().as_millis()));
+                        if let Some(preview) = loader::embedded_preview(&item.path) {
+                            crate::trace(&format!("load: camera preview {}x{} decoded after {} ms", preview.width, preview.height, t0.elapsed().as_millis()));
+                            // Some cameras embed a full-size JPEG (Sony 7R: 61 MP): no
+                            // more than the proxy's size is needed on screen.
+                            let preview = awpr_core::resize::resize_to_max_dim(preview, loader::PROXY_MAX_DIM);
+                            let base = ThumbnailBase { buffer: preview, proxy_source: None };
+                            let image = render_thumbnail(&base, &item, Some(adj.clone()));
+                            crate::trace(&format!("camera preview shown after {} ms", t0.elapsed().as_millis()));
+                            w.send(Msg::Preview { version, image: Arc::new(image) });
+                        }
+                    }
+                    if linear {
+                        // Straight to the final source: both proxies from one LibRaw
+                        // unpack, instead of the 8-bit proxy now and a second decode for
+                        // the linear one later (which also made the picture change twice).
+                        let _busy = w.editor_busy();
+                        loader::ensure_proxy_caches(&item.path, opt, cam);
+                        if loader::proxy_v3_ready(&item.path) {
+                            w.send(Msg::ProxyV3Ready { path: item.path.clone() });
+                        }
+                    }
+                }
+                let proxy = {
+                    let _busy = w.editor_busy();
+                    loader::load_proxy_for(&item.path, &adj, cam, opt)
+                };
+                if linear && !loader::proxy_v3_ready(&item.path) {
                     // Shown from the 8-bit proxy meanwhile; switched when it is built.
                     w.request_v3(&item.path, opt);
                 }
@@ -336,6 +469,66 @@ impl Worker {
             .expect("load thread");
     }
 
+    // ---- the 100 % view's full-resolution render ---------------------------------
+
+    /// Render the open photo at full resolution (replaces any request still waiting).
+    pub fn detail(&self, job: DetailJob) {
+        *self.detail_slot.lock().unwrap() = Some(DetailCmd::Render(job));
+        let _ = self.detail_signal.send(());
+    }
+
+    /// Release the full-resolution source kept for the open photo.
+    pub fn detail_clear(&self) {
+        *self.detail_slot.lock().unwrap() = Some(DetailCmd::Clear);
+        let _ = self.detail_signal.send(());
+    }
+
+    fn newer_detail_waiting(&self) -> bool {
+        self.detail_slot.lock().unwrap().is_some()
+    }
+
+    fn render_detail(&self, job: DetailJob, cache: &mut Option<(String, bool, bool, Arc<FloatImage>, ProcessContext)>) {
+        let t0 = std::time::Instant::now();
+        let _busy = self.editor_busy();
+        let (path, v3, hp) = (job.item.path.clone(), job.adj.is_v3(), job.opt.high_precision);
+        if !cache.as_ref().is_some_and(|(p, a, b, _, _)| *p == path && *a == v3 && *b == hp) {
+            // Another photo (or version): free the old source before decoding (61 MP is
+            // about 1 GB of floats).
+            *cache = None;
+            let Some((src, ctx)) = loader::decode_for_render(&path, &job.adj, job.camera.as_ref(), job.opt) else {
+                crate::trace(&format!("detail: cannot decode {}", paths::file_name(&path)));
+                self.send(Msg::DetailFailed(job.id));
+                return;
+            };
+            crate::trace(&format!("detail: decoded {} ({}x{}) in {} ms", paths::file_name(&path), src.width, src.height, t0.elapsed().as_millis()));
+            *cache = Some((path.clone(), v3, hp, Arc::new(src), ctx));
+        }
+        if self.newer_detail_waiting() {
+            return; // the adjustments moved on while decoding
+        }
+        let (_, _, _, src, ctx) = cache.as_ref().unwrap();
+        let ctx = &ProcessContext { skip_geometry: job.skip_geometry, ..ctx.clone() };
+        let t1 = std::time::Instant::now();
+        // A photo over the GPU's size cap renders in strips on export too: render only the
+        // strips the view needs, and finish their rows as the whole would be finished.
+        let window = job.gpu.filter(|g| !g.can_host(src.width, src.height)).and_then(|g| {
+            let plan = awpr_core::pipeline::WindowPlan::new(&job.adj, ctx, src.width, src.height)?;
+            let y0 = ((job.rows.0.clamp(0.0, 1.0) * plan.out_h as f32).floor() as usize).min(plan.out_h - 1);
+            let y1 = ((job.rows.1.clamp(0.0, 1.0) * plan.out_h as f32).ceil() as usize).clamp(y0 + 1, plan.out_h);
+            let (a, b) = plan.source_rows(y0, y1);
+            let local = g.local_rows(src, &job.adj, ctx, a, b).ok()?;
+            Some((plan.finish(&local, a, &job.adj, y0, y1), y0, plan.out_w, plan.out_h))
+        });
+        let (out, y_off, out_w, out_h) = window.unwrap_or_else(|| {
+            let out = job.gpu.and_then(|g| g.apply_any(src, &job.adj, ctx).ok()).unwrap_or_else(|| apply_to_float(src, &job.adj, ctx));
+            let (w, h) = (out.width, out.height);
+            (out, 0, w, h)
+        });
+        let image = to_color_image(&out);
+        crate::trace(&format!("detail: rendered rows {}..{} of {}x{} in {} ms (total {} ms)", y_off, y_off + out.height, out_w, out_h, t1.elapsed().as_millis(), t0.elapsed().as_millis()));
+        self.send(Msg::Detail(Box::new(DetailFrame { id: job.id, source_long: src.width.max(src.height), image, y_off, out_w, out_h, millis: t0.elapsed().as_millis() })));
+    }
+
     // ---- CPU rendering (no usable GPU) -------------------------------------------
 
     pub fn cpu_render(&self, proxy: Arc<FloatImage>, adj: ImageAdjustments, ctx: ProcessContext, version: u64) {
@@ -345,6 +538,13 @@ impl Worker {
             w.send(Msg::CpuRendered { version, image: Arc::new(out) });
         });
     }
+}
+
+/// Photos the folder cache builder decodes at once. Each holds up to two full-size float
+/// decodes (about 2 GB for 61 MP), and LibRaw already spreads one decode over the cores
+/// (OpenMP), so more at once mostly costs memory. AWPR_CACHE_THREADS overrides (1–8).
+fn cache_threads() -> usize {
+    std::env::var("AWPR_CACHE_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).map(|n| n.clamp(1, 8)).unwrap_or(2)
 }
 
 /// Attach LibRaw's colour data to a RAW's EXIF when it is missing. True when added.

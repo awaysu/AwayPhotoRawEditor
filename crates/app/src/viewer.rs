@@ -22,9 +22,17 @@ pub enum ZoomMode {
 
 /// Zoom / pan state. Scales are physical screen pixels per image pixel, so 100% stays
 /// 1:1 on any display scaling (judging sharpness and noise needs that).
+///
+/// "Image pixels" are the editing proxy's (2560 long edge); `detail` is how many of the
+/// photo's own pixels one of them stands for. 100 % means one *photo* pixel per screen
+/// pixel — `detail` proxy pixels — and the full-resolution render (`App::detail`) fills
+/// in the pixels the proxy does not have.
 pub struct ViewerState {
     pub mode: ZoomMode,
     scale: f32,
+    /// Photo pixels per proxy pixel (long edge over long edge), 1 when the proxy is the
+    /// whole photo.
+    pub detail: f32,
     /// The image point (image pixels) at the centre of the view.
     center: Pos2,
     image_size: Vec2,
@@ -39,7 +47,7 @@ const PAN_THRESHOLD: f32 = 4.0;
 
 impl Default for ViewerState {
     fn default() -> Self {
-        Self { mode: ZoomMode::Fit, scale: 1.0, center: Pos2::ZERO, image_size: Vec2::ZERO, press: None, press_middle: false, panned: false }
+        Self { mode: ZoomMode::Fit, scale: 1.0, detail: 1.0, center: Pos2::ZERO, image_size: Vec2::ZERO, press: None, press_middle: false, panned: false }
     }
 }
 
@@ -65,15 +73,27 @@ impl ViewerState {
         }
     }
 
+    /// The zoom in photo pixels (100 % = one photo pixel per screen pixel).
     pub fn zoom_percent(&self) -> f32 {
-        self.scale * 100.0
+        self.scale / self.detail * 100.0
+    }
+
+    /// Screen pixels per proxy pixel at a zoom given in photo pixels (1 = 100 %).
+    fn photo_zoom(&self, z: f32) -> f32 {
+        z * self.detail
+    }
+
+    /// Showing the proxy bigger than its own pixels: the full-resolution render is
+    /// what should be on screen.
+    pub fn beyond_proxy(&self) -> bool {
+        self.detail > 1.01 && self.scale > 1.001
     }
 
     fn fit_scale(&self, view: Rect, ppp: f32) -> f32 {
         if self.image_size.x <= 0.0 || self.image_size.y <= 0.0 {
             return 1.0;
         }
-        ((view.width() * ppp) / self.image_size.x).min((view.height() * ppp) / self.image_size.y).min(1.0)
+        ((view.width() * ppp) / self.image_size.x).min((view.height() * ppp) / self.image_size.y).min(self.photo_zoom(1.0))
     }
 
     fn clamp_center(&mut self, view: Rect, ppp: f32) {
@@ -100,8 +120,8 @@ impl ViewerState {
                 self.scale = self.fit_scale(view, ppp);
                 self.center = (size / 2.0).to_pos2();
             }
-            ZoomMode::Actual100 => self.scale = 1.0,
-            ZoomMode::Actual200 => self.scale = 2.0,
+            ZoomMode::Actual100 => self.scale = self.photo_zoom(1.0),
+            ZoomMode::Actual200 => self.scale = self.photo_zoom(2.0),
             ZoomMode::Custom => {}
         }
 
@@ -157,7 +177,7 @@ impl ViewerState {
                     let anchor = to_image(self, p);
                     let factor = (scroll / 200.0).exp();
                     let fit = self.fit_scale(view, ppp);
-                    self.scale = (self.scale * factor).clamp(fit.min(0.05), 8.0);
+                    self.scale = (self.scale * factor).clamp(fit.min(0.05), self.photo_zoom(8.0));
                     self.mode = ZoomMode::Custom;
                     self.center = anchor - (p - view.center()) * ppp / self.scale;
                 }
@@ -174,8 +194,8 @@ impl ViewerState {
         self.mode = mode;
         self.scale = match mode {
             ZoomMode::Fit => self.fit_scale(view, ppp),
-            ZoomMode::Actual100 => 1.0,
-            ZoomMode::Actual200 => 2.0,
+            ZoomMode::Actual100 => self.photo_zoom(1.0),
+            ZoomMode::Actual200 => self.photo_zoom(2.0),
             ZoomMode::Custom => self.scale,
         };
         // Keep the clicked image point under the pointer.
@@ -231,16 +251,18 @@ impl egui_wgpu::CallbackTrait for FrameCallback {
     }
 }
 
-/// Paint a GPU frame of `size` (image pixels) at `pl`.
-pub fn paint_gpu(ui: &egui::Ui, pl: &Placement, bind: &Arc<wgpu::BindGroup>, size: Vec2) {
+/// Paint a GPU frame of `frame` pixels across `pl.image` (a reduced drag frame is
+/// stretched over the whole proxy's rectangle).
+pub fn paint_gpu(ui: &egui::Ui, pl: &Placement, bind: &Arc<wgpu::BindGroup>, frame: Vec2) {
     let ppp = ui.ctx().pixels_per_point();
     // Display-encoded like the image (only edge pixels half off the image use it).
     let bg = theme::VIEWER;
+    let size = frame;
     let uniform = display::ViewUniform::new(
         size.x as usize,
         size.y as usize,
         [pl.image.min.x * ppp, pl.image.min.y * ppp],
-        pl.scale_px,
+        pl.image.width() * ppp / size.x.max(1.0),
         [bg.r() as f32 / 255.0, bg.g() as f32 / 255.0, bg.b() as f32 / 255.0],
         false,
     );

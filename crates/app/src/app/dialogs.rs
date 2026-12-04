@@ -109,9 +109,11 @@ impl App {
     fn set_gpu(&mut self, on: bool) {
         if !on {
             self.gpu = None;
+            self.gpu_pending = None;
             self.proxy_gpu = None;
+            self.proxy_small_gpu = None;
             self.gpu_status = t("已關閉 GPU 加速（CPU 算圖）").into();
-        } else if self.gpu.is_none() {
+        } else if self.gpu.is_none() && self.gpu_pending.is_none() {
             if let Some(rs) = &self.rs {
                 match awpr_gpu::GpuPipeline::with_device(&rs.adapter.get_info(), rs.device.clone(), rs.queue.clone()) {
                     Ok(p) => {
@@ -121,11 +123,7 @@ impl App {
                     Err(e) => self.gpu_status = f("GPU 無法使用，改用 CPU：{0}", &[&e]),
                 }
             }
-            if let (Some(g), Some(p)) = (self.gpu, &self.proxy) {
-                if g.can_host(p.width, p.height) {
-                    self.proxy_gpu = g.upload(p).ok();
-                }
-            }
+            self.upload_sources();
         }
         self.needs_render = true;
     }

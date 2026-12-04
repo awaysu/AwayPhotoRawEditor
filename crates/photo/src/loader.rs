@@ -336,6 +336,15 @@ pub fn fit_primaries(img: &mut FloatImage, adj: &ImageAdjustments, primaries: So
     }
 }
 
+/// The editor's source for these adjustments is already on disk (opening the photo will
+/// not have to decode the RAW): the linear proxy for a version-3 RAW, else the usual one.
+pub fn editor_source_cached(path: &str, adj: &ImageAdjustments, camera: Option<&CameraColorInfo>, opt: LoaderOptions) -> bool {
+    if adj.is_v3() && linear_capable(path, camera, opt) {
+        return proxy_v3_ready(path);
+    }
+    codec::is_complete(&paths::proxy_path(path)) && (!opt.high_precision || std::path::Path::new(&paths::proxy_f16_path(path)).exists())
+}
+
 /// The editor's: the linear proxy is used only once it is built (the background builder
 /// makes it); until then the usual proxy renders version 3 from its encoded pixels.
 pub fn load_proxy_for(path: &str, adj: &ImageAdjustments, camera: Option<&CameraColorInfo>, opt: LoaderOptions) -> Option<(FloatImage, DecodeSource, SourceKind, SourcePrimaries)> {

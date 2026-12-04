@@ -2,8 +2,10 @@
 //! `--selftest` / `--hashtest` switches.
 
 mod bench;
+mod bench3;
 mod cachebench;
 mod compare;
+mod detailtest;
 mod dllcheck;
 mod exporttest;
 mod gputest;
@@ -27,8 +29,10 @@ usage:
   awpr heictest <file>...         HEIC through the system decoder (size, orientation, EXIF)
   awpr tiletest <raw> [report]    full-size export render: GPU in strips vs CPU (版本 2 and 3)
   awpr viewtest <raw> [report]    the editor's viewer shader vs a CPU reference (offscreen, any backend)
+  awpr detailtest <raw> [report]  the 100 % view's part-of-the-photo render vs the whole (export) render
   awpr exporttest <image> <outDir> <report>  export JPEG / PNG / TIFF (8 / 16-bit, ICC, watermark) and check them
   awpr bench <raw>                decode / proxy / pipeline timings
+  awpr bench3 <raw>               處理版本 3 slider-render timings: the 2560 proxy and the reduced drag sources
   awpr cachebench <dir> <raw>...  cache build time: 處理版本 2 only vs + 處理版本 3 (two decodes / one), identical output
   awpr stages <raw>               SHA of each intermediate (bisect a cross-platform difference)
   awpr dumpsrc <raw> <out.f32>    write the hashtest source proxy
@@ -47,8 +51,10 @@ fn main() {
         Some("heictest") if args.len() >= 2 => heictest::run(&args[1..]),
         Some("tiletest") if args.len() >= 2 => tiletest::run(&args[1], args.get(2).map(String::as_str)),
         Some("viewtest") if args.len() >= 2 => viewtest::run(&args[1], args.get(2).map(String::as_str)),
+        Some("detailtest") if args.len() >= 2 => detailtest::run(&args[1], args.get(2).map(String::as_str)),
         Some("exporttest") if args.len() >= 4 => exporttest::run(&args[1], &args[2], &args[3]),
         Some("bench") if args.len() >= 2 => bench::run(&args[1]),
+        Some("bench3") if args.len() >= 2 => bench3::run(&args[1]),
         Some("cachebench") if args.len() >= 3 => cachebench::run(&args[1], &args[2..]),
         Some("stages") if args.len() >= 2 => stages::run(&args[1]),
         Some("dumpsrc") if args.len() >= 3 => compare::dump(&args[1], &args[2]),

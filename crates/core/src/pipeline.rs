@@ -260,6 +260,152 @@ pub fn run_tail<T: StageTarget>(mut t: T, adj: &ImageAdjustments, ctx: &ProcessC
     finish(t)
 }
 
+// ---- part of the output (the editor's 100 % view) ------------------------------
+
+/// How output rows of a large photo can be rendered from only the source rows they need:
+/// steps 1-7 on those rows (a strip, as the tiled export renders them), then this tail —
+/// the crop resample and the vignette of `run_tail`, row for row the same arithmetic.
+///
+/// Only for a tail that keeps rows local: no distortion (it maps through the whole
+/// frame), no 90° turn (rows become columns), no heal (it copies from anywhere), and the
+/// full geometry (not an overlay's). `None` otherwise: render the whole image.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowPlan {
+    /// The whole output's size.
+    pub out_w: usize,
+    pub out_h: usize,
+    src_w: usize,
+    src_h: usize,
+    /// The crop resample, unless the crop is the full frame.
+    crop: Option<ResampleParams>,
+}
+
+impl WindowPlan {
+    pub fn new(adj: &ImageAdjustments, ctx: &ProcessContext, src_w: usize, src_h: usize) -> Option<Self> {
+        if ctx.skip_crop_rect || !adj.heal_spots.is_empty() {
+            return None;
+        }
+        let (w, h) = (src_w, src_h);
+        if ctx.skip_geometry {
+            // A tool's frame: the source's, with only the vignette after steps 1-7.
+            return Some(Self { out_w: w, out_h: h, src_w, src_h, crop: None });
+        }
+        if adj.distortion != 0.0 || adj.rotation != Rotation::R0 {
+            return None;
+        }
+        let full_crop = adj.crop_x <= 0.0 && adj.crop_y <= 0.0 && adj.crop_width >= 1.0 && adj.crop_height >= 1.0 && adj.crop_angle == 0.0;
+        if full_crop {
+            return Some(Self { out_w: w, out_h: h, src_w, src_h, crop: None });
+        }
+        // As run_tail's 10b.
+        let out_w = (round_half_even(adj.crop_width.max(0.02).min(1.0) * w as f64) as i64).max(1) as usize;
+        let out_h = (round_half_even(adj.crop_height.max(0.02).min(1.0) * h as f64) as i64).max(1) as usize;
+        let cx = (adj.crop_x + adj.crop_width / 2.0) * w as f64;
+        let cy = (adj.crop_y + adj.crop_height / 2.0) * h as f64;
+        let a = adj.crop_angle * PI / 180.0;
+        let p = ResampleParams { mode: 1, k: 0.0, cx, cy, sin_a: a.sin(), cos_a: a.cos(), ox: out_w as f64 / 2.0, oy: out_h as f64 / 2.0 };
+        Some(Self { out_w, out_h, src_w, src_h, crop: Some(p) })
+    }
+
+    /// The source rows `a..b` that output rows `y0..y1` read.
+    pub fn source_rows(&self, y0: usize, y1: usize) -> (usize, usize) {
+        let h = self.src_h;
+        let Some(p) = self.crop else { return (y0, y1) };
+        // The source y is affine in the output x and y: its extremes are at the corners.
+        let mut lo = f64::MAX;
+        let mut hi = f64::MIN;
+        for x in [0.0, self.out_w.saturating_sub(1) as f64] {
+            for y in [y0 as f64, y1.saturating_sub(1) as f64] {
+                let (rx, ry) = (x - p.ox, y - p.oy);
+                let sy = p.cy + (rx * p.sin_a + ry * p.cos_a);
+                lo = lo.min(sy);
+                hi = hi.max(sy);
+            }
+        }
+        let clamp = |v: f64| v.max(0.0).min((h - 1) as f64);
+        // Bilinear reads floor(y) and the row below; one more row each side for safety.
+        let a = (clamp(lo) as usize).saturating_sub(1);
+        let b = (clamp(hi) as usize + 3).min(h);
+        (a, b)
+    }
+
+    /// Output rows `y0..y1` from `local`: steps 1-7 of source rows `a..a + local.height`.
+    pub fn finish(&self, local: &FloatImage, a: usize, adj: &ImageAdjustments, y0: usize, y1: usize) -> FloatImage {
+        debug_assert_eq!(local.width, self.src_w);
+        let rows = y1 - y0;
+        let mut out = match self.crop {
+            None => {
+                let stride = local.width * 4;
+                let mut o = FloatImage::new(local.width, rows);
+                o.data.copy_from_slice(&local.data[(y0 - a) * stride..(y1 - a) * stride]);
+                o
+            }
+            Some(p) => resample_rows(local, a, self.src_h, p, self.out_w, y0, rows),
+        };
+        if adj.vignette != 0.0 {
+            // 10c on the whole output's frame, rows numbered as in the whole.
+            let p = build_vignette_params(adj, self.out_w, self.out_h);
+            let k = PixelKernel::new(&p, self.out_w, self.out_h);
+            out.par_rows_mut(|y, row| k.row(y0 + y, row));
+        }
+        out
+    }
+}
+
+/// `resample` mode 1 for output rows `y0..y0 + rows`, reading a strip that holds source
+/// rows `a..` of a `full_h`-row image: the same coordinates, clamps and weights.
+fn resample_rows(strip: &FloatImage, a: usize, full_h: usize, p: ResampleParams, out_w: usize, y0: usize, rows: usize) -> FloatImage {
+    let mut dst = FloatImage::new(out_w, rows);
+    let ResampleParams { cx, cy, sin_a, cos_a, ox, oy, .. } = p;
+    dst.par_rows_mut(|yl, row| {
+        let ry = (y0 + yl) as f64 - oy;
+        for (x, px) in row.chunks_exact_mut(4).enumerate() {
+            let rx = x as f64 - ox;
+            let sx = cx + (rx * cos_a - ry * sin_a);
+            let sy = cy + (rx * sin_a + ry * cos_a);
+            px.copy_from_slice(&sample_bilinear_rows(strip, a, full_h, sx, sy));
+        }
+    });
+    dst
+}
+
+/// `sample_bilinear` on a strip: clamped to the whole image, rows indexed in the strip.
+#[inline(always)]
+fn sample_bilinear_rows(buf: &FloatImage, a: usize, full_h: usize, fx0: f64, fy0: f64) -> [f32; 4] {
+    let (w, h) = (buf.width, full_h);
+    let mut fx = fx0;
+    let mut fy = fy0;
+    if fx < 0.0 {
+        fx = 0.0;
+    } else if fx > (w - 1) as f64 {
+        fx = (w - 1) as f64;
+    }
+    if fy < 0.0 {
+        fy = 0.0;
+    } else if fy > (h - 1) as f64 {
+        fy = (h - 1) as f64;
+    }
+    let x0 = fx as usize;
+    let y0 = fy as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let tx = (fx - x0 as f64) as f32;
+    let ty = (fy - y0 as f64) as f32;
+    // Rows of the strip; `source_rows` made sure they are in it.
+    let last = buf.height - 1;
+    let (r0, r1) = (y0.saturating_sub(a).min(last), y1.saturating_sub(a).min(last));
+    let i00 = (r0 * w + x0) * 4;
+    let i10 = (r0 * w + x1) * 4;
+    let i01 = (r1 * w + x0) * 4;
+    let i11 = (r1 * w + x1) * 4;
+    let d = &buf.data;
+    let mut out = [0.0f32; 4];
+    for c in 0..4 {
+        out[c] = lerp2(d[i00 + c], d[i10 + c], d[i01 + c], d[i11 + c], tx, ty);
+    }
+    out
+}
+
 // ---- the CPU target (reference implementation) -------------------------------
 
 /// The image lives in CPU memory and every stage mutates it in place. Until the first

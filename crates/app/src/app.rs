@@ -35,11 +35,42 @@ use library::{Confirm, UndoStep};
 /// What the viewer currently shows.
 enum Display {
     None,
-    /// A frame still on the GPU, drawn from its buffer.
-    Gpu { frame: GpuFrame<'static>, bind: Arc<wgpu::BindGroup> },
-    /// The CPU fallback's result as a texture.
+    /// A frame still on the GPU, drawn from its buffer. `scale`: proxy pixels per frame
+    /// pixel (above 1 for the reduced frames rendered while a slider is dragged).
+    Gpu { frame: GpuFrame<'static>, bind: Arc<wgpu::BindGroup>, scale: f32 },
+    /// The CPU fallback's result (or the camera preview) as a texture, and the size it
+    /// stands for in proxy pixels.
     Cpu { tex: egui::TextureHandle, size: Vec2 },
 }
+
+/// Long edge of the source rendered while a slider is being dragged in the 符合視窗 view
+/// (the proxy is 2560): about what that view shows on a 1080p screen, so the picture
+/// barely changes, at 2.3× less work (Iris Xe, noise reduction + sharpening: 42 → 18 ms).
+const DRAG_MAX_DIM: usize = 1600;
+
+/// The full-resolution render behind the 100 % view (`App::detail`): rows
+/// `y_off..y_off + image height` of the `out_w`×`out_h` output.
+struct Detail {
+    /// The photo (strip key) and the adjustments it was rendered with.
+    key: String,
+    adj: ImageAdjustments,
+    image: Arc<egui::ColorImage>,
+    y_off: usize,
+    out_w: usize,
+    out_h: usize,
+    /// Rendered in a tool's frame (漸層 / 修護 / 遮罩: before the geometry).
+    skip_geometry: bool,
+    /// The part on the GPU: texture and its window (x, y, w, h) in output pixels.
+    tex: Option<(egui::TextureHandle, [usize; 4])>,
+}
+
+/// A full-resolution render asked for: request id, photo key, adjustments, output rows
+/// (fractions of its height), in a tool's frame.
+type DetailRequest = (u64, String, ImageAdjustments, (f32, f32), bool);
+
+/// Largest side of the texture cut from the full-resolution render (the view needs at
+/// most its own size; a margin lets small pans reuse it). 8192 covers a 4K screen at 50 %.
+const DETAIL_TEX_MAX: usize = 8192;
 
 /// The 色彩 section's pages.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,9 +102,34 @@ pub struct ShotPlan {
 /// the C# build's `Ui.DesignClientHeight`.
 pub(crate) const DESIGN_HEIGHT: f32 = 1010.0;
 
+/// The GPU kernels being built on a background thread (`spawn_gpu_build`).
+type GpuBuild = Receiver<Result<&'static GpuPipeline, String>>;
+
+/// Build the GPU pipeline on the window's device without blocking the UI thread. The
+/// folder cache builder starts no photo until it is done (`busy`): LibRaw's decodes take
+/// every core, and the shader compile then took 8 s instead of 3.
+fn spawn_gpu_build(rs: &egui_wgpu::RenderState, busy: worker::BusyGuard) -> GpuBuild {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (info, device, queue) = (rs.adapter.get_info(), rs.device.clone(), rs.queue.clone());
+    std::thread::Builder::new()
+        .name("gpu-build".into())
+        .spawn(move || {
+            let _busy = busy;
+            let t0 = Instant::now();
+            // Lives as long as the program; frames borrow it.
+            let r = GpuPipeline::with_device(&info, device, queue).map(|p| &*Box::leak(Box::new(p)));
+            crate::trace(&format!("gpu pipeline built in {} ms (ok: {})", t0.elapsed().as_millis(), r.is_ok()));
+            let _ = tx.send(r);
+        })
+        .expect("gpu build thread");
+    rx
+}
+
 pub struct App {
     rs: Option<egui_wgpu::RenderState>,
     gpu: Option<&'static GpuPipeline>,
+    /// Still compiling the GPU kernels (renders go to the CPU until they are ready).
+    gpu_pending: Option<GpuBuild>,
     gpu_status: String,
     font: Option<String>,
     settings: Settings,
@@ -113,6 +169,26 @@ pub struct App {
     undecodable: std::collections::HashSet<String>,
     proxy: Option<Arc<FloatImage>>,
     proxy_gpu: Option<GpuFrame<'static>>,
+    /// The proxy shrunk to `DRAG_MAX_DIM`, rendered while a slider is dragged (None when
+    /// the proxy is not bigger than that).
+    proxy_small: Option<Arc<FloatImage>>,
+    proxy_small_gpu: Option<GpuFrame<'static>>,
+    /// The frame on screen came from `proxy_small`: render the full proxy once the drag ends.
+    shown_reduced: bool,
+    /// A widget (slider, curve point) is being dragged this frame.
+    dragging: bool,
+    /// Proxy pixels per pixel of the CPU render in flight.
+    cpu_render_scale: f32,
+    /// The 100 % view's full-resolution render, the one being made (request id, photo
+    /// key, adjustments) and when the adjustments last changed (it waits for a pause).
+    detail: Option<Detail>,
+    detail_pending: Option<DetailRequest>,
+    detail_seq: u64,
+    last_edit: Instant,
+    /// This frame wanted the full-resolution render and did not have it (--shot waits).
+    detail_missing: bool,
+    /// The photo (key) whose full-resolution render failed: its 100 % view stays on the proxy.
+    detail_failed: Option<String>,
     display: Display,
     needs_render: bool,
     render_version: u64,
@@ -235,27 +311,26 @@ impl App {
         // --shot: the strip scrolled this far (its ◀ ▶ arrows).
         let shot_strip_offset = std::env::var("AWPR_SHOT_STRIP_SCROLL").ok().filter(|_| shot.is_some()).and_then(|v| v.parse::<f32>().ok());
         let rs = cc.wgpu_render_state.clone();
-        let (mut gpu, mut gpu_status) = (None, t("沒有 GPU").to_string());
+        let (gpu, mut gpu_status) = (None, t("沒有 GPU").to_string());
+        let mut gpu_pending = None;
+        let (worker, rx) = Worker::new(cc.egui_ctx.clone());
         if let Some(rs) = &rs {
             DisplayPipeline::install(rs);
             crate::trace(&format!("adapter {:?}, surface format {:?}", rs.adapter.get_info().name, rs.target_format));
             if settings.use_gpu {
-                match GpuPipeline::with_device(&rs.adapter.get_info(), rs.device.clone(), rs.queue.clone()) {
-                    Ok(p) => {
-                        gpu_status = p.status.clone();
-                        // Lives as long as the program; frames borrow it.
-                        gpu = Some(&*Box::leak(Box::new(p)));
-                    }
-                    Err(e) => gpu_status = f("GPU 無法使用，改用 CPU：{0}", &[&e]),
-                }
+                // Compiling the kernels takes seconds on some drivers (3.1 s on an Iris Xe
+                // under D3D12): build them off the UI thread so the window opens at once.
+                // Photos render on the CPU meanwhile; `poll_gpu` switches over.
+                gpu_pending = Some(spawn_gpu_build(rs, worker.editor_busy()));
+                gpu_status = String::new();
             } else {
                 gpu_status = t("已關閉 GPU 加速（CPU 算圖）").into();
             }
         }
-        let (worker, rx) = Worker::new(cc.egui_ctx.clone());
         let mut app = Self {
             rs,
             gpu,
+            gpu_pending,
             gpu_status,
             font,
             settings,
@@ -287,6 +362,17 @@ impl App {
             undecodable: Default::default(),
             proxy: None,
             proxy_gpu: None,
+            proxy_small: None,
+            proxy_small_gpu: None,
+            shown_reduced: false,
+            dragging: false,
+            cpu_render_scale: 1.0,
+            detail: None,
+            detail_pending: None,
+            detail_seq: 0,
+            last_edit: Instant::now(),
+            detail_missing: false,
+            detail_failed: None,
             display: Display::None,
             needs_render: false,
             render_version: 0,
@@ -483,6 +569,9 @@ impl App {
         }
         self.save_current_if_dirty();
         self.clear_photo();
+        // The full-size source kept for the photo left (about 1 GB for 61 MP).
+        self.worker.detail_clear();
+        self.detail_failed = None;
         self.current = Some(index);
         self.scroll_to_current = true;
         self.loading = true;
@@ -533,9 +622,31 @@ impl App {
         self.worker.load_photo(self.items[i].clone(), self.load_version, self.settings.loader_options(), Some(self.adj.clone()));
     }
 
+    /// Put the open photo's proxy (and its drag-sized copy) on the GPU, when there is one.
+    pub(crate) fn upload_sources(&mut self) {
+        self.proxy_gpu = None;
+        self.proxy_small_gpu = None;
+        let (Some(gpu), Some(proxy)) = (self.gpu, self.proxy.clone()) else { return };
+        if gpu.can_host(proxy.width, proxy.height) {
+            match gpu.upload(&proxy) {
+                Ok(f) => self.proxy_gpu = Some(f),
+                Err(e) => self.status = f("GPU 上傳失敗，改用 CPU：{0}", &[&e]),
+            }
+        }
+        if let Some(small) = &self.proxy_small {
+            self.proxy_small_gpu = gpu.upload(small).ok();
+        }
+    }
+
     fn clear_photo(&mut self) {
         self.proxy = None;
         self.proxy_gpu = None;
+        self.proxy_small = None;
+        self.proxy_small_gpu = None;
+        self.shown_reduced = false;
+        self.detail = None;
+        self.detail_pending = None;
+        self.viewer.detail = 1.0;
         self.display = Display::None;
         self.hist = None;
         self.hist_job = None;
@@ -559,6 +670,7 @@ impl App {
     /// No photo any more: also drop the tool and the picker (`ResetPanelsToDefault`).
     fn clear_editor(&mut self) {
         self.clear_photo();
+        self.worker.detail_clear();
         self.current = None;
         self.loading = false;
         self.tool = ToolMode::None;
@@ -586,6 +698,9 @@ impl App {
         self.p3_file = l.p3_file;
         self.decode_error = l.decode_error.clone().filter(|s| !s.is_empty());
         self.proxy_gpu = None;
+        self.proxy_small_gpu = None;
+        self.detail = None;
+        self.detail_pending = None;
         let Some(proxy) = l.proxy else {
             self.status = match &self.decode_error {
                 Some(reason) => format!("{} · {reason}", t("無法讀取這張照片")),
@@ -596,16 +711,16 @@ impl App {
             }
             return;
         };
-        if let Some(gpu) = self.gpu {
-            if gpu.can_host(proxy.width, proxy.height) {
-                match gpu.upload(&proxy) {
-                    Ok(f) => self.proxy_gpu = Some(f),
-                    Err(e) => self.status = f("GPU 上傳失敗，改用 CPU：{0}", &[&e]),
-                }
-            }
-        }
         self.status = f("{0} · {1} x {2} · 載入 {3} ms", &[&self.items[self.current.unwrap_or(0)].name(), &proxy.width, &proxy.height, &l.millis]);
+        // Photo pixels per proxy pixel, long edge over long edge (the EXIF size; the
+        // full-resolution render corrects it when it arrives).
+        let proxy_long = proxy.width.max(proxy.height) as f32;
+        let photo_long = self.exif.as_ref().map(|e| e.width.max(e.height) as f32).unwrap_or(0.0);
+        self.viewer.detail = if photo_long > proxy_long * 1.01 { photo_long / proxy_long } else { 1.0 };
+        self.proxy_small = (proxy.width.max(proxy.height) > DRAG_MAX_DIM)
+            .then(|| Arc::new(awpr_core::resize::resize_to_max_dim(proxy.clone(), DRAG_MAX_DIM)));
         self.proxy = Some(Arc::new(proxy));
+        self.upload_sources();
         self.needs_render = true;
         if l.reload {
             return;
@@ -695,6 +810,7 @@ impl App {
 
     fn edited(&mut self) {
         self.needs_render = true;
+        self.last_edit = Instant::now();
         self.thumb_live_due = Some(Instant::now() + Duration::from_millis(200));
         if let Some(i) = self.current {
             self.items[i].edited = !store::is_default(&self.adj);
@@ -1114,18 +1230,32 @@ impl App {
         self.needs_render = false;
         let adj = self.render_adjustments();
         let ctx = self.process_context();
-        if let (Some(gpu), Some(src), Some(rs)) = (self.gpu, self.proxy_gpu.as_ref(), self.rs.as_ref()) {
+        // While a slider is dragged in the 符合視窗 view, the drag-sized source; the full
+        // proxy again once it is let go (`ui`).
+        let reduced = self.dragging && self.viewer.mode == ZoomMode::Fit && self.tool == ToolMode::None && !self.wb_picker;
+        let small = self.proxy_small.as_ref().filter(|_| reduced);
+        let ratio = match (small, &self.proxy) {
+            (Some(s), Some(p)) => p.width as f32 / s.width as f32,
+            _ => 1.0,
+        };
+        let gpu_src = if small.is_some() { self.proxy_small_gpu.as_ref().or(self.proxy_gpu.as_ref()) } else { self.proxy_gpu.as_ref() };
+        let gpu_ratio = if small.is_some() && self.proxy_small_gpu.is_some() { ratio } else { 1.0 };
+        if let (Some(gpu), Some(src), Some(rs)) = (self.gpu, gpu_src, self.rs.as_ref()) {
             let t0 = Instant::now();
+            // A CPU render still in flight (from before the GPU was ready) is stale now.
+            self.render_version += 1;
             match gpu.render(src, &adj, &ctx) {
                 Ok(frame) => {
                     let bind = Arc::new(DisplayPipeline::bind(rs, frame.buffer()));
                     self.hist_job = Some((gpu.histogram(&frame), t0));
-                    self.display = Display::Gpu { frame, bind };
+                    self.display = Display::Gpu { frame, bind, scale: gpu_ratio };
+                    self.shown_reduced = gpu_ratio != 1.0;
                     return;
                 }
                 Err(e) => {
                     self.status = f("GPU 算圖失敗，改用 CPU：{0}", &[&e]);
                     self.proxy_gpu = None;
+                    self.proxy_small_gpu = None;
                 }
             }
         }
@@ -1135,15 +1265,45 @@ impl App {
             self.needs_render = true;
             return;
         }
+        let (src, scale) = match small {
+            Some(s) => (s.clone(), ratio),
+            None => (proxy, 1.0),
+        };
         self.cpu_inflight = true;
         self.render_version += 1;
+        self.cpu_render_scale = scale;
+        self.shown_reduced = scale != 1.0;
         self.render_note = t("CPU 算圖中…").into();
-        self.worker.cpu_render(proxy, adj, ctx, self.render_version);
+        self.worker.cpu_render(src, adj, ctx, self.render_version);
     }
 
     // ---- messages ------------------------------------------------------------------
 
+    /// The background GPU build finished: switch the open photo over to it.
+    fn poll_gpu(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.gpu_pending else { return };
+        let r = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("GPU build thread ended".into()),
+        };
+        self.gpu_pending = None;
+        match r {
+            Ok(p) => {
+                self.gpu_status = p.status.clone();
+                self.gpu = Some(p);
+                self.upload_sources();
+                self.needs_render = true;
+            }
+            Err(e) => self.gpu_status = f("GPU 無法使用，改用 CPU：{0}", &[&e]),
+        }
+    }
+
     fn drain(&mut self, ctx: &egui::Context) {
+        self.poll_gpu(ctx);
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Thumb { key, image, version } => {
@@ -1176,11 +1336,43 @@ impl App {
                         self.cache_progress = if done >= total { None } else { Some((done, total, name)) };
                     }
                 }
+                Msg::DetailFailed(id) => {
+                    if let Some((pid, key, ..)) = self.detail_pending.take_if(|p| p.0 == id) {
+                        let _ = pid;
+                        self.detail_failed = Some(key); // do not ask again for this photo
+                    }
+                }
+                Msg::Detail(d) => {
+                    let Some((id, key, adj, rows, skip_geometry)) = self.detail_pending.take() else { continue };
+                    if d.id != id {
+                        self.detail_pending = Some((id, key, adj, rows, skip_geometry)); // an older one
+                        continue;
+                    }
+                    // The exact ratio, now that the photo's own size is known.
+                    if let Some(p) = &self.proxy {
+                        let proxy_long = p.width.max(p.height) as f32;
+                        if d.source_long as f32 > proxy_long * 1.01 {
+                            self.viewer.detail = d.source_long as f32 / proxy_long;
+                        }
+                    }
+                    crate::trace(&format!("detail shown: {}x{} (rows from {}) after {} ms", d.image.width(), d.image.height(), d.y_off, d.millis));
+                    self.detail = Some(Detail { key, adj, image: Arc::new(d.image), y_off: d.y_off, out_w: d.out_w, out_h: d.out_h, skip_geometry, tex: None });
+                }
+                Msg::Preview { version, image } => {
+                    // Only while that photo is still loading and nothing better is shown.
+                    if version == self.load_version && self.loading && self.proxy.is_none() {
+                        self.hist = Some(Histogram::from_float(&image.data));
+                        let size = Vec2::new(image.width as f32, image.height as f32);
+                        let tex = ctx.load_texture("photo", worker::to_color_image(&image), egui::TextureOptions::LINEAR);
+                        self.display = Display::Cpu { tex, size };
+                        self.render_note = t("相機預覽").into();
+                    }
+                }
                 Msg::CpuRendered { version, image } => {
                     self.cpu_inflight = false;
                     if version == self.render_version && self.proxy.is_some() {
                         self.hist = Some(Histogram::from_float(&image.data));
-                        let size = Vec2::new(image.width as f32, image.height as f32);
+                        let size = Vec2::new(image.width as f32, image.height as f32) * self.cpu_render_scale;
                         // Exact pixels from 100 % up (judging sharpness), smoothed below.
                         let filter = if matches!(self.viewer.mode, ZoomMode::Actual100 | ZoomMode::Actual200) { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
                         let tex = ctx.load_texture("photo", worker::to_color_image(&image), filter);
@@ -1840,15 +2032,140 @@ impl App {
         });
     }
 
+    /// 100 % and closer: the full-resolution render over the proxy — the photo's own
+    /// pixels, rendered as export renders them. Asked for once the adjustments rest
+    /// (`DETAIL_IDLE`); until it arrives (and while sliders move) the proxy shows.
+    fn paint_detail(&mut self, ui: &egui::Ui, pl: &Placement) {
+        const DETAIL_IDLE: Duration = Duration::from_millis(250);
+        let want = self.viewer.beyond_proxy()
+            && self.viewer.zoom_percent() >= 50.0
+            // Not under the crop overlay (its frame is the uncropped photo, seldom judged
+            // at 100 %); the other tools show their frame at full resolution too.
+            && self.tool != ToolMode::Crop
+            && !self.wb_picker
+            && self.has_photo()
+            && !self.shown_reduced;
+        let skip = self.process_context().skip_geometry;
+        let Some(i) = self.current.filter(|_| want) else { return };
+        let vis = pl.view.intersect(pl.image);
+        if vis.width() <= 0.0 || vis.height() <= 0.0 || pl.image.width() <= 0.0 {
+            return;
+        }
+        // The visible part as fractions of the output.
+        let nx = |x: f32| ((x - pl.image.min.x) / pl.image.width()).clamp(0.0, 1.0);
+        let ny = |y: f32| ((y - pl.image.min.y) / pl.image.height()).clamp(0.0, 1.0);
+        let (nx0, nx1, ny0, ny1) = (nx(vis.min.x), nx(vis.max.x), ny(vis.min.y), ny(vis.max.y));
+        let key = self.items[i].key.clone();
+        if self.detail_failed.as_ref() == Some(&key) {
+            return;
+        }
+        let adj = self.render_adjustments();
+        let current = self.detail.as_ref().is_some_and(|d| d.key == key && d.skip_geometry == skip && store::value_equals(&d.adj, &adj));
+        let covers = self.detail.as_ref().is_some_and(|d| {
+            let y0 = (ny0 * d.out_h as f32).floor() as usize;
+            let y1 = ((ny1 * d.out_h as f32).ceil() as usize).min(d.out_h);
+            y0 >= d.y_off && y1 <= d.y_off + d.image.height()
+        });
+        if !(current && covers) {
+            self.detail_missing = true;
+            let asked = self.detail_pending.as_ref().is_some_and(|(_, k, a, (r0, r1), s)| *k == key && *s == skip && store::value_equals(a, &adj) && *r0 <= ny0 && *r1 >= ny1);
+            // Not before the GPU kernels are built (a few seconds after start): the CPU
+            // would render the whole photo, seconds for 61 MP, where the GPU renders the
+            // rows in view. `poll_gpu` keeps repainting until then.
+            if !asked && !self.dragging && self.gpu_pending.is_none() {
+                let rest = self.last_edit.elapsed();
+                if rest >= DETAIL_IDLE {
+                    // The visible rows and a quarter of their height above and below (a
+                    // small pan needs no new render).
+                    let m = (ny1 - ny0) * 0.25;
+                    self.request_detail(key, adj, ((ny0 - m).max(0.0), (ny1 + m).min(1.0)), skip);
+                } else {
+                    ui.ctx().request_repaint_after(DETAIL_IDLE - rest);
+                }
+            }
+            if self.detail_pending.is_some() || self.gpu_pending.is_some() {
+                self.render_note = t("載入原尺寸…").into();
+            }
+            if !current {
+                return; // other adjustments: the proxy, until the new render
+            }
+            // Panned past the rows rendered: what there is shows, the proxy around it.
+        }
+        let ppp = ui.ctx().pixels_per_point();
+        let max_side = ui.ctx().input(|i| i.max_texture_side).min(DETAIL_TEX_MAX);
+        let Some(d) = self.detail.as_mut() else { return };
+        let (ow, oh) = (d.out_w, d.out_h);
+        let (r0, r1) = (d.y_off, d.y_off + d.image.height());
+        // The visible part in output pixels, within the rows rendered.
+        let x0 = (nx0 * ow as f32).floor() as usize;
+        let x1 = ((nx1 * ow as f32).ceil() as usize).min(ow);
+        let y0 = ((ny0 * oh as f32).floor() as usize).clamp(r0, r1);
+        let y1 = ((ny1 * oh as f32).ceil() as usize).clamp(r0, r1);
+        let (vw, vh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+        if vw == 0 || vh == 0 || vw > max_side || vh > max_side {
+            return; // nothing rendered here, or larger than one texture: the proxy stays
+        }
+        let covered = d.tex.as_ref().is_some_and(|(_, [wx, wy, ww, wh])| x0 >= *wx && y0 >= *wy && x1 <= wx + ww && y1 <= wy + wh);
+        if !covered {
+            // The visible part with half its size around it (small pans reuse it).
+            let span = |a: usize, len: usize, lo: usize, hi: usize| {
+                // The margin only up to 4096: a 4K view's own size is already a large upload.
+                let want = (len * 2).min(len.max(4096)).min(max_side).min(hi - lo);
+                let start = a.saturating_sub((want - len) / 2).max(lo).min(hi - want);
+                (start, want)
+            };
+            let (wx, ww) = span(x0, vw, 0, ow);
+            let (wy, wh) = span(y0, vh, r0, r1);
+            let region = d.image.region_by_pixels([wx, wy - r0], [ww, wh]);
+            // Photo pixels drawn at least one screen pixel each: exact pixels, as the
+            // proxy viewer shows them from 100 % up.
+            let screen_per_px = pl.image.width() * ppp / ow as f32;
+            let filter = if screen_per_px >= 0.999 { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
+            let tex = ui.ctx().load_texture("detail", region, filter);
+            d.tex = Some((tex, [wx, wy, ww, wh]));
+        }
+        let Some((tex, [wx, wy, ww, wh])) = &d.tex else { return };
+        let sx = pl.image.width() / ow as f32;
+        let sy = pl.image.height() / oh as f32;
+        let r = egui::Rect::from_min_size(
+            egui::pos2(pl.image.min.x + *wx as f32 * sx, pl.image.min.y + *wy as f32 * sy),
+            egui::vec2(*ww as f32 * sx, *wh as f32 * sy),
+        );
+        let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+        ui.painter().with_clip_rect(pl.view).image(tex.id(), r, uv, Color32::WHITE);
+        if self.detail_pending.is_none() {
+            self.render_note = t("原尺寸").into();
+        }
+    }
+
+    fn request_detail(&mut self, key: String, adj: ImageAdjustments, rows: (f32, f32), skip_geometry: bool) {
+        let Some(i) = self.current else { return };
+        self.detail_seq += 1;
+        let camera = self.exif.as_ref().and_then(|e| e.camera.clone());
+        self.worker.detail(worker::DetailJob {
+            id: self.detail_seq,
+            item: self.items[i].clone(),
+            adj: adj.clone(),
+            opt: self.settings.loader_options(),
+            camera,
+            gpu: self.gpu,
+            rows,
+            skip_geometry,
+        });
+        self.detail_pending = Some((self.detail_seq, key, adj, rows, skip_geometry));
+    }
+
     fn viewer(&mut self, ui: &mut egui::Ui) {
         let rect = ui.available_rect_before_wrap();
         let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         ui.painter().rect_filled(rect, 0.0, theme::VIEWER);
+        // The size in proxy pixels (a reduced drag frame stands for the whole proxy).
         let size = match &self.display {
             Display::None => None,
-            Display::Gpu { frame, .. } => Some(Vec2::new(frame.width as f32, frame.height as f32)),
+            Display::Gpu { frame, scale, .. } => Some(Vec2::new(frame.width as f32, frame.height as f32) * *scale),
             Display::Cpu { size, .. } => Some(*size),
         };
+        self.detail_missing = false;
         let Some(size) = size else {
             let msg = if self.loading { t("載入中…") } else if self.items.is_empty() { "" } else { t("沒有可顯示的照片") };
             ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg, egui::FontId::proportional(theme::scaled(16.0)), theme::TEXT_FAINT);
@@ -1858,10 +2175,11 @@ impl App {
         let left_free = self.tool == ToolMode::None && !self.wb_picker;
         let pl: Placement = self.viewer.update(ui, &resp, size, left_free);
         match &self.display {
-            Display::Gpu { bind, .. } => viewer::paint_gpu(ui, &pl, bind, size),
+            Display::Gpu { bind, frame, .. } => viewer::paint_gpu(ui, &pl, bind, Vec2::new(frame.width as f32, frame.height as f32)),
             Display::Cpu { tex, .. } => viewer::paint_texture(ui, &pl, tex),
             Display::None => {}
         }
+        self.paint_detail(ui, &pl);
         let v = View {
             ox: pl.image.min.x as f64,
             oy: pl.image.min.y as f64,
@@ -2052,7 +2370,7 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-        let ready = !self.loading && self.hist.is_some() && self.cache_progress.is_none() && !self.needs_render && self.hist_job.is_none() && self.thumb_live_due.is_none() && !waiting_v3;
+        let ready = !self.loading && self.gpu_pending.is_none() && !self.detail_missing && self.hist.is_some() && self.cache_progress.is_none() && !self.needs_render && self.hist_job.is_none() && self.thumb_live_due.is_none() && !waiting_v3;
         let waited = s.started.elapsed();
         if !s.requested && ((ready && waited > Duration::from_millis(1500)) || waited > Duration::from_secs(120)) {
             s.requested = true;
@@ -2216,6 +2534,11 @@ impl eframe::App for App {
         ));
         self.drain(&ctx);
         self.keyboard(&ctx);
+        self.dragging = ctx.dragged_id().is_some();
+        if !self.dragging && self.shown_reduced {
+            // The drag ended on a reduced frame: the full proxy again.
+            self.needs_render = true;
+        }
         if self.needs_render && self.proxy.is_some() {
             self.render();
         }

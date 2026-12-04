@@ -379,26 +379,52 @@ impl GpuPipeline {
     /// pipeline's own code.
     pub fn apply_tiled(&self, src: &FloatImage, adj: &ImageAdjustments, ctx: &ProcessContext) -> Result<FloatImage, StageError> {
         let (w, h) = (src.width, src.height);
+        let trace = std::env::var_os("AWPR_TILE_TRACE").is_some();
+        let t0 = std::time::Instant::now();
+        let mut times = (0.0, 0.0, 0.0);
+        let mut out = FloatImage::new(w, h);
+        self.local_rows_into(src, adj, ctx, 0, h, &mut out.data, &mut times)?;
+        let (t_copy, t_gpu, t_back) = times;
+        let tt = std::time::Instant::now();
+        if !adj.heal_spots.is_empty() {
+            pipeline::heal(&mut out, adj); // 8
+        }
+        let r = pipeline::run_tail(pipeline::CpuTarget::new(&out), adj, ctx);
+        if trace {
+            eprintln!("tiled: copy+upload {:.0} ms, gpu {:.0} ms, readback {:.0} ms, cpu tail {:.0} ms, total {:.0} ms", t_copy * 1e3, t_gpu * 1e3, t_back * 1e3, tt.elapsed().as_secs_f64() * 1e3, t0.elapsed().as_secs_f64() * 1e3);
+        }
+        r
+    }
+
+    /// Steps 1-7 (`run_local`) of source rows `y0..y1` only, full width, in strips with
+    /// `BLUR_MARGIN` rows of overlap — the tiled export's strips, for the part of a large
+    /// photo the editor's 100 % view shows (`pipeline::WindowPlan` finishes them).
+    pub fn local_rows(&self, src: &FloatImage, adj: &ImageAdjustments, ctx: &ProcessContext, y0: usize, y1: usize) -> Result<FloatImage, StageError> {
+        let mut out = FloatImage::new(src.width, y1 - y0);
+        self.local_rows_into(src, adj, ctx, y0, y1, &mut out.data, &mut (0.0, 0.0, 0.0))?;
+        Ok(out)
+    }
+
+    /// Rows `y0..y1` of steps 1-7 into `out` (exactly those rows), adding the time spent
+    /// uploading, on the GPU and reading back to `times`.
+    fn local_rows_into(&self, src: &FloatImage, adj: &ImageAdjustments, ctx: &ProcessContext, y0: usize, y1: usize, out: &mut [f32], times: &mut (f64, f64, f64)) -> Result<(), StageError> {
+        let (w, h) = (src.width, src.height);
         let m = pipeline::BLUR_MARGIN;
         let rows = (self.max_pixels / w.max(1)).saturating_sub(2 * m).min(4096);
         if rows < 64 {
             return Err(err(format!("{w} px wide is too wide to tile")));
         }
-        let trace = std::env::var_os("AWPR_TILE_TRACE").is_some();
-        let t0 = std::time::Instant::now();
-        let (mut t_copy, mut t_gpu, mut t_back) = (0.0, 0.0, 0.0);
-        let mut out = FloatImage::new(w, h);
         let stride = w * 4;
-        let mut y = 0;
-        while y < h {
-            let keep = rows.min(h - y);
+        let mut y = y0;
+        while y < y1 {
+            let keep = rows.min(y1 - y);
             let (a, b) = (y.saturating_sub(m), (y + keep + m).min(h));
             let tc = std::time::Instant::now();
             // Straight from the source rows: no copy of the strip on the CPU side.
             let buffer = self.borrow(w, b - a);
             self.queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&src.data[a * stride..b * stride]));
             let frame = GpuFrame { gpu: self, buffer: Some(buffer), width: w, height: b - a };
-            t_copy += tc.elapsed().as_secs_f64();
+            times.0 += tc.elapsed().as_secs_f64();
             let tg = std::time::Instant::now();
             let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let oom = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -410,21 +436,14 @@ impl GpuPipeline {
             }
             let res = r?;
             res.wait()?;
-            t_gpu += tg.elapsed().as_secs_f64();
+            times.1 += tg.elapsed().as_secs_f64();
             let tb = std::time::Instant::now();
-            self.read_rows_into(res.buffer(), w, y - a, keep, &mut out.data[y * stride..(y + keep) * stride])?;
-            t_back += tb.elapsed().as_secs_f64();
+            let o = (y - y0) * stride;
+            self.read_rows_into(res.buffer(), w, y - a, keep, &mut out[o..o + keep * stride])?;
+            times.2 += tb.elapsed().as_secs_f64();
             y += keep;
         }
-        let tt = std::time::Instant::now();
-        if !adj.heal_spots.is_empty() {
-            pipeline::heal(&mut out, adj); // 8
-        }
-        let r = pipeline::run_tail(pipeline::CpuTarget::new(&out), adj, ctx);
-        if trace {
-            eprintln!("tiled: copy+upload {:.0} ms, gpu {:.0} ms, readback {:.0} ms, cpu tail {:.0} ms, total {:.0} ms", t_copy * 1e3, t_gpu * 1e3, t_back * 1e3, tt.elapsed().as_secs_f64() * 1e3, t0.elapsed().as_secs_f64() * 1e3);
-        }
-        r
+        Ok(())
     }
 
     /// Run steps 1-10 on the GPU and read the result back (export, diagnostics).
