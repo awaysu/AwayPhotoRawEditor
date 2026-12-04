@@ -515,6 +515,7 @@ dependencies = [
  "eframe",
  "egui-wgpu",
  "image",
+ "rayon",
  "rfd",
  "serde_json",
  "sys-locale",

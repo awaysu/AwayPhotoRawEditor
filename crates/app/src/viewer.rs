@@ -73,6 +73,13 @@ impl ViewerState {
         }
     }
 
+    /// A free zoom at `percent` of the photo's pixels, centred (--shot).
+    pub fn set_percent(&mut self, percent: f32) {
+        self.mode = ZoomMode::Custom;
+        self.scale = self.photo_zoom(percent / 100.0);
+        self.center = (self.image_size / 2.0).to_pos2();
+    }
+
     /// The zoom in photo pixels (100 % = one photo pixel per screen pixel).
     pub fn zoom_percent(&self) -> f32 {
         self.scale / self.detail * 100.0

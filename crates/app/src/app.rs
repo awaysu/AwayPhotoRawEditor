@@ -60,13 +60,40 @@ struct Detail {
     out_h: usize,
     /// Rendered in a tool's frame (漸層 / 修護 / 遮罩: before the geometry).
     skip_geometry: bool,
-    /// The part on the GPU: texture and its window (x, y, w, h) in output pixels.
-    tex: Option<(egui::TextureHandle, [usize; 4])>,
+    /// The part on the GPU: texture, its window (x, y, w, h) in output pixels and how it
+    /// was made (`step`: 0 = exact pixels for 100 % and closer, n = n×n pixels averaged
+    /// into one for the views below 100 %).
+    tex: Option<(egui::TextureHandle, [usize; 4], usize)>,
 }
 
 /// A full-resolution render asked for: request id, photo key, adjustments, output rows
 /// (fractions of its height), in a tool's frame.
 type DetailRequest = (u64, String, ImageAdjustments, (f32, f32), bool);
+
+/// Part of `img` with every n×n pixels averaged into one (w and h multiples of n): the
+/// full-resolution render reduced for a view below 50 %.
+fn box_reduce(img: &egui::ColorImage, [x, y]: [usize; 2], [w, h]: [usize; 2], n: usize) -> egui::ColorImage {
+    use rayon::prelude::*;
+    let (ow, oh) = (w / n, h / n);
+    let stride = img.width();
+    let mut out = vec![Color32::BLACK; ow * oh];
+    out.par_chunks_mut(ow.max(1)).enumerate().for_each(|(oy, row)| {
+        for (ox, px) in row.iter_mut().enumerate() {
+            let mut sum = [0u32; 3];
+            for dy in 0..n {
+                let base = (y + oy * n + dy) * stride + x + ox * n;
+                for c in &img.pixels[base..base + n] {
+                    sum[0] += c.r() as u32;
+                    sum[1] += c.g() as u32;
+                    sum[2] += c.b() as u32;
+                }
+            }
+            let k = (n * n) as u32;
+            *px = Color32::from_rgb(((sum[0] + k / 2) / k) as u8, ((sum[1] + k / 2) / k) as u8, ((sum[2] + k / 2) / k) as u8);
+        }
+    });
+    egui::ColorImage::new([ow, oh], out)
+}
 
 /// Largest side of the texture cut from the full-resolution render (the view needs at
 /// most its own size; a margin lets small pans reuse it). 8192 covers a 4K screen at 50 %.
@@ -743,6 +770,12 @@ impl App {
             match std::env::var("AWPR_SHOT_ZOOM").as_deref() {
                 Ok("100") => self.viewer.set_mode(ZoomMode::Actual100),
                 Ok("200") => self.viewer.set_mode(ZoomMode::Actual200),
+                // Any other percentage: a free zoom, as the wheel leaves it.
+                Ok(v) => {
+                    if let Ok(p) = v.parse::<f32>() {
+                        self.viewer.set_percent(p);
+                    }
+                }
                 _ => {}
             }
             if let Ok(t) = std::env::var("AWPR_SHOT_TOOL") {
@@ -2038,7 +2071,6 @@ impl App {
     fn paint_detail(&mut self, ui: &egui::Ui, pl: &Placement) {
         const DETAIL_IDLE: Duration = Duration::from_millis(250);
         let want = self.viewer.beyond_proxy()
-            && self.viewer.zoom_percent() >= 50.0
             // Not under the crop overlay (its frame is the uncropped photo, seldom judged
             // at 100 %); the other tools show their frame at full resolution too.
             && self.tool != ToolMode::Crop
@@ -2102,29 +2134,34 @@ impl App {
         let y0 = ((ny0 * oh as f32).floor() as usize).clamp(r0, r1);
         let y1 = ((ny1 * oh as f32).ceil() as usize).clamp(r0, r1);
         let (vw, vh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
-        if vw == 0 || vh == 0 || vw > max_side || vh > max_side {
+        // Photo pixels drawn at least one screen pixel each: exact pixels, as the proxy
+        // viewer shows them from 100 % up. Below that the texture is filtered, and below
+        // 50 % n×n pixels are averaged into one first (the filter alone would alias).
+        let screen_per_px = pl.image.width() * ppp / ow as f32;
+        let step = if screen_per_px >= 0.999 { 0 } else { ((1.0 / screen_per_px).floor() as usize).clamp(1, 8) };
+        let n = step.max(1);
+        if vw < n || vh < n || vw / n > max_side || vh / n > max_side {
             return; // nothing rendered here, or larger than one texture: the proxy stays
         }
-        let covered = d.tex.as_ref().is_some_and(|(_, [wx, wy, ww, wh])| x0 >= *wx && y0 >= *wy && x1 <= wx + ww && y1 <= wy + wh);
+        let covered = d.tex.as_ref().is_some_and(|(_, [wx, wy, ww, wh], s)| *s == step && x0 >= *wx && y0 >= *wy && x1 <= wx + ww && y1 <= wy + wh);
         if !covered {
-            // The visible part with half its size around it (small pans reuse it).
+            // The visible part with half its size around it (small pans reuse it), in
+            // whole groups of n pixels.
             let span = |a: usize, len: usize, lo: usize, hi: usize| {
                 // The margin only up to 4096: a 4K view's own size is already a large upload.
-                let want = (len * 2).min(len.max(4096)).min(max_side).min(hi - lo);
-                let start = a.saturating_sub((want - len) / 2).max(lo).min(hi - want);
+                let cap = (len / n).max(4096).min(max_side) * n;
+                let want = ((len * 2).min(cap).min(hi - lo) / n * n).max(n);
+                let start = a.saturating_sub((want.saturating_sub(len)) / 2).max(lo).min(hi - want);
                 (start, want)
             };
             let (wx, ww) = span(x0, vw, 0, ow);
             let (wy, wh) = span(y0, vh, r0, r1);
-            let region = d.image.region_by_pixels([wx, wy - r0], [ww, wh]);
-            // Photo pixels drawn at least one screen pixel each: exact pixels, as the
-            // proxy viewer shows them from 100 % up.
-            let screen_per_px = pl.image.width() * ppp / ow as f32;
-            let filter = if screen_per_px >= 0.999 { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
+            let region = if n == 1 { d.image.region_by_pixels([wx, wy - r0], [ww, wh]) } else { box_reduce(&d.image, [wx, wy - r0], [ww, wh], n) };
+            let filter = if step == 0 { egui::TextureOptions::NEAREST } else { egui::TextureOptions::LINEAR };
             let tex = ui.ctx().load_texture("detail", region, filter);
-            d.tex = Some((tex, [wx, wy, ww, wh]));
+            d.tex = Some((tex, [wx, wy, ww, wh], step));
         }
-        let Some((tex, [wx, wy, ww, wh])) = &d.tex else { return };
+        let Some((tex, [wx, wy, ww, wh], _)) = &d.tex else { return };
         let sx = pl.image.width() / ow as f32;
         let sy = pl.image.height() / oh as f32;
         let r = egui::Rect::from_min_size(
