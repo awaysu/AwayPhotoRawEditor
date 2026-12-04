@@ -513,6 +513,85 @@ impl StageTarget for CpuTarget<'_> {
     }
 }
 
+/// Rows `a..` of a larger image in CPU memory, for `local_rows_cpu`: the stages of
+/// `run_local` on the strip, the position-dependent ones told where it sits.
+struct CpuStrip {
+    buf: FloatImage,
+    full_h: usize,
+    a: usize,
+}
+
+impl StageTarget for CpuStrip {
+    type Output = FloatImage;
+
+    fn width(&self) -> usize {
+        self.buf.width
+    }
+
+    fn height(&self) -> usize {
+        self.buf.height
+    }
+
+    fn pixel(&mut self, p: &PixelStageParams) -> Result<(), StageError> {
+        // The kernel of the whole image, on these rows of it.
+        let k = PixelKernel::new(p, self.buf.width, self.full_h);
+        let a = self.a;
+        self.buf.par_rows_mut(|y, row| k.row(a + y, row));
+        Ok(())
+    }
+
+    fn pixel_v3(&mut self, p: &V3Params) -> Result<(), StageError> {
+        crate::v3::apply(&mut self.buf, p);
+        Ok(())
+    }
+
+    fn masks(&mut self, p: &MaskParams) -> Result<(), StageError> {
+        crate::masks::apply(&mut self.buf, p);
+        Ok(())
+    }
+
+    fn blur(&mut self, op: BlurOp) -> Result<(), StageError> {
+        apply_blur_op(&mut self.buf, op);
+        Ok(())
+    }
+
+    fn heal(&mut self, _: &ImageAdjustments) -> Result<(), StageError> {
+        Err("a strip cannot heal".into())
+    }
+
+    fn resample(&mut self, _: ResampleParams, _: usize, _: usize) -> Result<(), StageError> {
+        Err("a strip has no geometry".into())
+    }
+
+    fn rotate(&mut self, _: Rotation) -> Result<(), StageError> {
+        Err("a strip has no geometry".into())
+    }
+
+    fn result(self) -> Result<FloatImage, StageError> {
+        Ok(self.buf)
+    }
+
+    fn frame(&self) -> (usize, usize, usize) {
+        (self.buf.width, self.full_h, self.a)
+    }
+}
+
+/// Steps 1-7 (`run_local`) of source rows `y0..y1` only, on the CPU: the strip with
+/// `BLUR_MARGIN` rows around it, as the GPU's tiled export renders its strips. The same
+/// code as the whole image's, so the rows are the whole render's rows exactly.
+pub fn local_rows_cpu(src: &FloatImage, adj: &ImageAdjustments, ctx: &ProcessContext, y0: usize, y1: usize) -> FloatImage {
+    let (w, h) = (src.width, src.height);
+    let (a, b) = (y0.saturating_sub(BLUR_MARGIN), (y1 + BLUR_MARGIN).min(h));
+    let stride = w * 4;
+    let mut buf = FloatImage::new(w, b - a);
+    buf.data.copy_from_slice(&src.data[a * stride..b * stride]);
+    let mut t = CpuStrip { buf, full_h: h, a };
+    run_local(&mut t, adj, ctx).expect("the CPU strip's local stages cannot fail");
+    let mut out = FloatImage::new(w, y1 - y0);
+    out.data.copy_from_slice(&t.buf.data[(y0 - a) * stride..(y1 - a) * stride]);
+    out
+}
+
 // ---- parameter builders ------------------------------------------------------
 
 fn build_color_params(adj: &ImageAdjustments, ctx: &ProcessContext, with_gradients: bool) -> PixelStageParams {

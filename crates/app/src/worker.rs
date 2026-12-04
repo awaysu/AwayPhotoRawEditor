@@ -511,11 +511,18 @@ impl Worker {
         let t1 = std::time::Instant::now();
         // A photo over the GPU's size cap renders in strips on export too: render only the
         // strips the view needs, and finish their rows as the whole would be finished.
-        let window = job.gpu.filter(|g| !g.can_host(src.width, src.height)).and_then(|g| {
+        // Without a GPU the same, on the CPU, for any photo larger than the proxy.
+        let windowed = job.gpu.map_or(src.width.max(src.height) > loader::PROXY_MAX_DIM, |g| !g.can_host(src.width, src.height));
+        let window = Some(()).filter(|_| windowed).and_then(|_| {
             let plan = awpr_core::pipeline::WindowPlan::new(&job.adj, ctx, src.width, src.height)?;
             let y0 = ((job.rows.0.clamp(0.0, 1.0) * plan.out_h as f32).floor() as usize).min(plan.out_h - 1);
             let y1 = ((job.rows.1.clamp(0.0, 1.0) * plan.out_h as f32).ceil() as usize).clamp(y0 + 1, plan.out_h);
-            let out = plan.render(&job.adj, y0, y1, |a, b| g.local_rows(src, &job.adj, ctx, a, b)).ok()?;
+            let out = plan
+                .render(&job.adj, y0, y1, |a, b| match job.gpu {
+                    Some(g) => g.local_rows(src, &job.adj, ctx, a, b),
+                    None => Ok(awpr_core::pipeline::local_rows_cpu(src, &job.adj, ctx, a, b)),
+                })
+                .ok()?;
             Some((out, y0, plan.out_w, plan.out_h))
         });
         let (out, y_off, out_w, out_h) = window.unwrap_or_else(|| {
@@ -541,9 +548,75 @@ impl Worker {
 
 /// Photos the folder cache builder decodes at once. Each holds up to two full-size float
 /// decodes (about 2 GB for 61 MP), and LibRaw already spreads one decode over the cores
-/// (OpenMP), so more at once mostly costs memory. AWPR_CACHE_THREADS overrides (1–8).
+/// (OpenMP), so more at once mostly costs memory: two, or one on a machine with less
+/// than 12 GB (the open photo and its 100 % view need their own 2 GB).
+/// AWPR_CACHE_THREADS overrides (1–8).
 fn cache_threads() -> usize {
-    std::env::var("AWPR_CACHE_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).map(|n| n.clamp(1, 8)).unwrap_or(2)
+    let auto = || {
+        let gb = total_memory_bytes().map(|b| b as f64 / (1u64 << 30) as f64);
+        let n = if gb.is_some_and(|g| g < 12.0) { 1 } else { 2 };
+        crate::trace(&format!("cache threads: {n} (memory: {})", gb.map_or("unknown".to_string(), |g| format!("{g:.1} GB"))));
+        n
+    };
+    std::env::var("AWPR_CACHE_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).map(|n| n.clamp(1, 8)).unwrap_or_else(auto)
+}
+
+/// The machine's physical memory, when the system tells.
+#[cfg(windows)]
+fn total_memory_bytes() -> Option<u64> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut m = MemoryStatusEx {
+        length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        memory_load: 0,
+        total_phys: 0,
+        avail_phys: 0,
+        total_page_file: 0,
+        avail_page_file: 0,
+        total_virtual: 0,
+        avail_virtual: 0,
+        avail_extended_virtual: 0,
+    };
+    // SAFETY: `m` is a properly sized MEMORYSTATUSEX with dwLength set, as the call requires.
+    (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.total_phys)
+}
+
+#[cfg(target_os = "linux")]
+fn total_memory_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = text.lines().find_map(|l| l.strip_prefix("MemTotal:"))?.split_whitespace().next()?.parse::<u64>().ok()?;
+    Some(kb * 1024)
+}
+
+#[cfg(target_os = "macos")]
+fn total_memory_bytes() -> Option<u64> {
+    extern "C" {
+        fn sysctlbyname(name: *const std::ffi::c_char, oldp: *mut std::ffi::c_void, oldlenp: *mut usize, newp: *mut std::ffi::c_void, newlen: usize) -> std::ffi::c_int;
+    }
+    let mut value: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: hw.memsize is a 64-bit integer; `value` and `len` describe exactly that buffer.
+    let r = unsafe { sysctlbyname(c"hw.memsize".as_ptr(), (&mut value as *mut u64).cast(), &mut len, std::ptr::null_mut(), 0) };
+    (r == 0 && len == std::mem::size_of::<u64>()).then_some(value)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn total_memory_bytes() -> Option<u64> {
+    None
 }
 
 /// Attach LibRaw's colour data to a RAW's EXIF when it is missing. True when added.

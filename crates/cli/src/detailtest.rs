@@ -92,6 +92,9 @@ pub fn run(path: &str, report: Option<&str>) -> i32 {
             continue;
         };
         let t_whole = t.elapsed().as_secs_f64() * 1000.0;
+        let t = Instant::now();
+        let cpu_whole = Some(awpr_core::apply_to_float(&full, &adj, &ctx));
+        let t_cpu = t.elapsed().as_secs_f64() * 1000.0;
         let Some(plan) = WindowPlan::new(&adj, &ctx, full.width, full.height) else {
             line(format!("!! {name}: 不適用部分列"));
             ok = false;
@@ -134,6 +137,16 @@ pub fn run(path: &str, report: Option<&str>) -> i32 {
                 if worst >= 2 {
                     d2 += 1;
                 }
+            }
+            // Without a GPU the same rows come from the CPU: the whole render's code on
+            // a strip, compared with the CPU's whole render — exactly equal.
+            if let Some(cpu) = &cpu_whole {
+                let t = Instant::now();
+                let rows: Result<FloatImage, std::convert::Infallible> = plan.render(&adj, y0, y1, |a, b| Ok(awpr_core::pipeline::local_rows_cpu(&full, &adj, &ctx, a, b)));
+                let rows = rows.unwrap();
+                let same = rows.data == cpu.data[y0 * stride..y1 * stride];
+                ok &= same;
+                line(format!("{}   CPU 部分列 {:.0} ms／CPU 整張 {t_cpu:.0} ms：{}", if same { "✅" } else { "❌" }, t.elapsed().as_secs_f64() * 1000.0, if same { "逐位元相同" } else { "不同" }));
             }
             let px = part.width * part.height;
             let pass = d2 == 0 && (d1 as f64) <= px as f64 * 0.0007;
