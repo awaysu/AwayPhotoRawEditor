@@ -8,10 +8,11 @@ AwayPhotoRawEditor 以 **Rust 重寫為 Windows / macOS / Linux 三平台版**�
 - 下載頁：https://www.awaysu.cc/software/awayphotoraweditor ／ GitHub Releases：https://github.com/awaysu/AwayPhotoRawEditor/releases
 
 ## 目前狀態
-- **1.1.1 已發佈（2026-10-11，tag `v1.1.1`，awaysu.cc + GitHub Release，三平台皆簽章／公證）**：介面第三～六輪（TASK-014～017）。1.1.0（2026-10-10）是 Rust 版第一個正式版，接續 C# 1.0.18。
+- **1.1.2 已發佈（2026-12-11，tag `v1.1.2`，awaysu.cc + GitHub Release，三平台皆簽章／公證）**：效能（100% 原圖像素、只算畫面上的列、啟動／匯入加速、相機預覽）。
+- 1.1.1（2026-10-11）：介面第三～六輪（TASK-014～017）。1.1.0（2026-10-10）是 Rust 版第一個正式版，接續 C# 1.0.18。
 - 重寫的第 0–10 步全部完成（2026-10-09），步驟內容與 commit 見 `docs/ROADMAP.md`，各步報告在 `docs/`。
 - 之前短暫發過 2.0.0／2.0.1，已依使用者決定撤回：GitHub tag／Release 刪除、awaysu.cc 的版本說明與封存檔清除。git 歷史裡仍有 2.0.x 的 commit 訊息，不要再改。
-- 之後為維護與新需求；下一版從 **1.1.2**（修正）或 **1.2.0**（新功能）起。
+- 之後為維護與新需求；下一版從 **1.1.3**（有改動時第三位自動 +1，使用者 2026-12-11 指示）或 **1.2.0**（新功能）起。
 - PoC 原本在 `C:\Users\AwayWork\Desktop\WORKSPACE2\testAwayPhotoRawEditor\AwayPhotoRawEditor_Rust`（第 1–3 步，三平台驗證過），已不再使用。
 
 ## 工作方式（Multi-Agent）
@@ -59,7 +60,7 @@ cargo test --workspace                   # 1.1.1：76 項
 | Linux x86_64（12 核，RTX 3060） | `ssh awpr-linux` | `/home/awaysu/WorkspaceAwaysu/AwayPhotoRawEditor` | rustc 1.99（/usr/bin） |
 | macOS 26.6 arm64（M2） | `ssh awpr-mac` | `/Users/awaysu/WorkspaceAwaysu/AwayPhotoRawEditor` | rustc 1.99（`export PATH=/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:$PATH`，非互動 shell 要自己加） |
 - 兩台的 `AwayPhotoRawEditor` 是 Agent-12 的工作目錄（origin 是 GitHub）；**發佈建置用旁邊的 worktree `AwayPhotoRawEditor-rel`**（`git fetch --tags origin && git checkout v<版本>` 後跑打包腳本），不要動 Agent-12 的工作目錄，也不要動 `AwayPhotoRawEditor_Rust_PoC`。
-- **Mac 簽章／公證要在同一個 SSH 指令裡解鎖登入鑰匙圈**（解鎖狀態跟 security session 走；密碼從 `D:Awaysumac_keychain.txt` 第一行讀進環境變數，2026-10-11 起）：`AWPR_KEYCHAIN_PASSWORD=… AWPR_SIGN_IDENTITY="Developer ID Application: Chih-Wei Su (BNH8YS88T9)" AWPR_NOTARY_PROFILE=AwayTerminalNotary scripts/package-macos.sh`。公證約 3–5 分鐘，用背景工作等。
+- **Mac 簽章／公證要在同一個 SSH 指令裡解鎖登入鑰匙圈**（解鎖狀態跟 security session 走；密碼從 `D:\Awaysu\web_info.txt`「mac mini登入密碼」那行讀進環境變數（`mac_keychain.txt` 已不存在，2026-12-11））：`AWPR_KEYCHAIN_PASSWORD=… AWPR_SIGN_IDENTITY="Developer ID Application: Chih-Wei Su (BNH8YS88T9)" AWPR_NOTARY_PROFILE=AwayTerminalNotary scripts/package-macos.sh`。公證約 3–5 分鐘，用背景工作等。
 - 不要動 Mac 上鎖住的 `awpr-signing`／`ios-signing` 鑰匙圈。
 
 ## 發佈流程（1.1.0 實跑過，細節在 `docs/RELEASE.md`）
