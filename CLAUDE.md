@@ -9,11 +9,14 @@ AwayPhotoRawEditor 以 **Rust 重寫為 Windows / macOS / Linux 三平台版**�
 
 ## 目前狀態
 - **1.1.3 已發佈（2026-12-14，tag `v1.1.3`，awaysu.cc + GitHub Release）**：新的程式圖示。
-- **1.1.2 已發佈（2026-12-11，tag `v1.1.2`，awaysu.cc + GitHub Release，三平台皆簽章／公證）**：效能（100% 原圖像素、只算畫面上的列、啟動／匯入加速、相機預覽）。
+- **1.1.2 已發佈（2026-12-11，tag `v1.1.2`，awaysu.cc + GitHub Release，三平台皆簽章／公證）**：效能，核心色彩算式未變（commit 54de873、0746cba、0f526d9、de1aa31）。
+  - 100% 檢視以原圖像素計算：停手 250 ms 後背景用匯出路徑算原尺寸，超過 GPU 上限的照片只算畫面上的列（`pipeline::WindowPlan`＋`GpuPipeline::local_rows`，無 GPU 用 `local_rows_cpu`）；有修護點時也適用（`heal_patch_rows`／`heal_rows`）；裁切工具維持 proxy。低於 50% 先做 n×n 平均再貼圖。
+  - 啟動時 GPU 管線在背景編譯，期間用 CPU；未快取的 RAW 先顯示相機內嵌預覽；符合視窗下拖曳滑桿用 1600 px 來源，放手後算完整 proxy。
+  - 快取同時處理張數：記憶體低於 12 GB 為 1，否則 2。
 - 1.1.1（2026-10-11）：介面第三～六輪（TASK-014～017）。1.1.0（2026-10-10）是 Rust 版第一個正式版，接續 C# 1.0.18。
 - 重寫的第 0–10 步全部完成（2026-10-09），步驟內容與 commit 見 `docs/ROADMAP.md`，各步報告在 `docs/`。
 - 之前短暫發過 2.0.0／2.0.1，已依使用者決定撤回：GitHub tag／Release 刪除、awaysu.cc 的版本說明與封存檔清除。git 歷史裡仍有 2.0.x 的 commit 訊息，不要再改。
-- 之後為維護與新需求；下一版從 **1.1.3**（有改動時第三位自動 +1，使用者 2026-12-11 指示）或 **1.2.0**（新功能）起。
+- 之後為維護與新需求；下一版從 **1.1.4** 起。**上一個 tag 之後有改動就自動把第三位 +1 再發佈，不必問**（使用者 2026-12-11 指示）；同一版本號不重新上傳不同內容。
 - PoC 原本在 `C:\Users\AwayWork\Desktop\WORKSPACE2\testAwayPhotoRawEditor\AwayPhotoRawEditor_Rust`（第 1–3 步，三平台驗證過），已不再使用。
 
 ## 工作方式（Multi-Agent）
@@ -38,14 +41,15 @@ cargo build --release                    # Windows / Linux（Rust ≥ 1.95）
 scripts/build-macos.sh <libomp>          # macOS
 target/release/AwayPhotoRawEditor        # 開上次的資料夾
 target/release/AwayPhotoRawEditor --shot <資料夾> <out.png> [WxH] [第幾張]   # 離屏截圖後結束
-target/release/awpr hashtest|gputest|gputest3|viewtest|v3cmp|bench|stages|meta|info|heictest|exporttest ...
-cargo test --workspace                   # 1.1.1：76 項
+target/release/awpr hashtest|gputest|gputest3|viewtest|v3cmp|bench|stages|meta|info|heictest|exporttest|bench3|detailtest ...
+cargo test --workspace                   # 1.1.2：76 項
 ```
-- 環境變數：`AWPR_NO_GPU=1` 強制 CPU；`AWPR_TRACE=<檔案>` 執行軌跡；`AWPR_UI_SCALE=1.5`、`AWPR_LANG=de` 模擬縮放／語言；截圖用 `AWPR_SHOT_ADJ="exposure=1,hlr=100,version=3"`、`AWPR_SHOT_ZOOM`、`AWPR_SHOT_TOOL`、`AWPR_SHOT_COLOR_TAB`、`AWPR_SHOT_HSL_TAB`、`AWPR_SHOT_SCROLL=bottom`、`AWPR_SHOT_XMP=1`、`AWPR_SHOT_STRIP_SCROLL=<點數>`、`AWPR_SHOT_DLG=settings-custom|close`（鍵名見 `crates/app/src/app.rs` 的 `apply_adjust_spec`）。
+- 環境變數：`AWPR_NO_GPU=1` 強制 CPU；`AWPR_TRACE=<檔案>` 執行軌跡；`AWPR_CACHE_THREADS=1–8` 覆寫快取執行緒數；`AWPR_UI_SCALE=1.5`、`AWPR_LANG=de` 模擬縮放／語言；截圖用 `AWPR_SHOT_ADJ="exposure=1,hlr=100,version=3"`、`AWPR_SHOT_ZOOM`（任意百分比）、`AWPR_SHOT_TOOL`、`AWPR_SHOT_COLOR_TAB`、`AWPR_SHOT_HSL_TAB`、`AWPR_SHOT_SCROLL=bottom`、`AWPR_SHOT_XMP=1`、`AWPR_SHOT_STRIP_SCROLL=<點數>`、`AWPR_SHOT_DLG=settings-custom|close`（鍵名見 `crates/app/src/app.rs` 的 `apply_adjust_spec`）。
 - Windows 正式版沒有主控台，panic 寫到 `%TEMP%\awpr_crash.txt`；`--features console` 保留主控台。
 - ⚠️ 本機防毒軟體會擋新建置的 exe（無聲結束、沒有紀錄；留下 `.tmp` 快取檔是典型症狀）。`--shot` 失敗時先懷疑這個，不要花時間查程式；請使用者暫時關閉或把 `target` 加入排除清單。
 - 重建前先關掉殘留的 `AwayPhotoRawEditor.exe`（只砍自己啟動的 PID）。
 - Linux 截圖：建置機上 `xvfb-run -a -s "-screen 0 1920x1080x24" target/release/AwayPhotoRawEditor --shot …`。Mac 在 SSH 下 **無法** `--shot`（沒有 GUI session，建不出 Metal 裝置，2026-10-10 實測卡死）；Mac 畫面要請使用者在機器前看。
+- `awpr detailtest`：比對「只算部分列」與整張匯出是否一致；改 `WindowPlan`、`local_rows*`、修護的列計算後要重跑。
 
 ## 介面版面（1.1.1）
 頂部工具列（大按鈕，「匯出…」在最右、藍色）→ 右欄從工具列下方到視窗底（「直方圖與照片資訊」一區（無處理版本列）、工具四分頁（遮罩清單是下拉）；底部固定：全部重設／恢復上一步／重做）；縮圖列（144）只橫跨左欄與影像區；左欄（基本調整、色彩三分頁、細節、風格檔）；影像區底部檢視工具列。側欄寬 `SIDE_W = 312`；每個滑桿「名稱｜滑桿｜數值」一列不換行；開工具時照片資訊維持完整表格（1.1.1）、直方圖變矮（32）；沒開工具時工具區只有四個分頁按鈕。1920×1080／150% 下，沒開工具、修護時右欄不出現捲軸；裁切、漸層與遮罩會出現捲軸，使用者 2026-10-10 決定接受（方案 D，見 .ai/bus/0053）。
@@ -64,11 +68,12 @@ cargo test --workspace                   # 1.1.1：76 項
 - **Mac 簽章／公證要在同一個 SSH 指令裡解鎖登入鑰匙圈**（解鎖狀態跟 security session 走；密碼從 `D:\Awaysu\web_info.txt`「mac mini登入密碼」那行讀進環境變數（`mac_keychain.txt` 已不存在，2026-12-11））：`AWPR_KEYCHAIN_PASSWORD=… AWPR_SIGN_IDENTITY="Developer ID Application: Chih-Wei Su (BNH8YS88T9)" AWPR_NOTARY_PROFILE=AwayTerminalNotary scripts/package-macos.sh`。公證約 3–5 分鐘，用背景工作等。
 - 不要動 Mac 上鎖住的 `awpr-signing`／`ios-signing` 鑰匙圈。
 
-## 發佈流程（1.1.0 實跑過，細節在 `docs/RELEASE.md`）
+## 發佈流程（1.1.0、1.1.2 實跑過，細節在 `docs/RELEASE.md`）
+0. 先 `git fetch` 並同步 main、看最新 tag 與網站 `check_update` 的版本（可能已從別的機器發過新版），再決定版本號。
 1. 版本在 `Cargo.toml`（`version_has_one_source` 測試）；`CHANGELOG.md` 新段在最上；`docs/RELEASE-NOTES-<版本>.md`；README「目前版本」。
 2. push main、`git tag -a v<版本>`、push tag。
 3. Windows：`powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1`（簽章指紋 997D278FE3FD6FFA1F8E43683047530DE7210C66，含時間戳）→ `dist/`。Linux：`-rel` worktree 跑 `scripts/package-linux.sh`。Mac：上面那行。三個可同時跑。
-4. awaysu.cc：每檔 `api.php?action=upload`（exe、zip、dmg、deb、rpm），changelog **只帶該版本段落**用檔案帶入（`-F "changelog=<檔案"`；檔尾「---」後的 legacy 說明會被解析成另一個版本條目，2026-10-10 發生過，用 `delete_changelog` 清掉）。上傳會自動把被取代的檔封存到 old_versions。驗證 `check_update` 三平台。
+4. awaysu.cc：每檔 `api.php?action=upload`（exe、zip、dmg、deb、rpm），changelog **只帶該版本段落**用檔案帶入（`-F "changelog=<檔案"`；檔尾「---」後的 legacy 說明會被解析成另一個版本條目，2026-10-10 發生過，用 `delete_changelog` 清掉）；標題行由伺服器自動加，檔案裡要先去掉 `## <版本>` 那行。每檔帶 `sha256` 讓伺服器比對。上傳會自動把被取代的檔封存到 old_versions。驗證 `check_update` 三平台。
 5. `gh release create v<版本> --notes-file docs/RELEASE-NOTES-<版本>.md <5 個檔> dist/SHA256SUMS-<版本>.txt`。CI 的 release.yml 只上傳 unsigned artifact，不碰 Release 資產。
 6. 更新本檔「目前狀態」、`docs/ROADMAP.md`，commit push，INFO 給 Agent-12。
 - 把舊檔放進網站「舊版本」：API 沒有直接動作，用「備份現行檔 → upload 舊檔（帶 download_id，不帶 version）→ upload 原檔換回 → delete_old_version 多出的現行版歸檔 → keep_old_version」（2026-10-11 1.0.19.dmg 實跑過）。
