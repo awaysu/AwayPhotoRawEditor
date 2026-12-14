@@ -121,7 +121,12 @@ fn main() -> eframe::Result {
     }
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("AwayPhotoRawEditor")
-        .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/linux/awayphotoraweditor.png")).unwrap_or_default())
+        // macOS 用空的圖示 ＝ 沿用 .app 裡的 AppIcon.icns（有 Apple 規範的留白）
+        .with_icon(if cfg!(target_os = "macos") {
+            egui::IconData::default()
+        } else {
+            eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/linux/awayphotoraweditor.png")).unwrap_or_default()
+        })
         .with_inner_size(size)
         .with_min_inner_size(egui::vec2(1100.0, 700.0));
     if shot.is_none() {
