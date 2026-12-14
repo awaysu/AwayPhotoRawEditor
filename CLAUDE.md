@@ -8,6 +8,7 @@ AwayPhotoRawEditor 以 **Rust 重寫為 Windows / macOS / Linux 三平台版**�
 - 下載頁：https://www.awaysu.cc/software/awayphotoraweditor ／ GitHub Releases：https://github.com/awaysu/AwayPhotoRawEditor/releases
 
 ## 目前狀態
+- **1.1.3 已發佈（2026-12-14，tag `v1.1.3`，awaysu.cc + GitHub Release）**：新的程式圖示。
 - **1.1.2 已發佈（2026-12-11，tag `v1.1.2`，awaysu.cc + GitHub Release，三平台皆簽章／公證）**：效能（100% 原圖像素、只算畫面上的列、啟動／匯入加速、相機預覽）。
 - 1.1.1（2026-10-11）：介面第三～六輪（TASK-014～017）。1.1.0（2026-10-10）是 Rust 版第一個正式版，接續 C# 1.0.18。
 - 重寫的第 0–10 步全部完成（2026-10-09），步驟內容與 commit 見 `docs/ROADMAP.md`，各步報告在 `docs/`。
